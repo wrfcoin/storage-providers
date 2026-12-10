@@ -72,13 +72,24 @@ impl IpfsStorageProvider {
         }
     }
 
-    /// Compute a content hash using SHA-256.
-    fn compute_hash(data: &[u8]) -> String {
-        wrfcoin_storage_common::hashing::ipfs_content_id(data).hash
+    /// The CID Kubo would assign to `data`, computed locally. That is only possible for a single
+    /// raw block (`data.len() <= RAW_BLOCK_MAX`); a larger object would get a dag-pb root from
+    /// Kubo, so it is refused rather than named by an ID that changes once Kubo stores it.
+    fn local_cid(data: &[u8]) -> Result<String, StorageError> {
+        let max = wrfcoin_storage_common::hashing::RAW_BLOCK_MAX;
+        if data.len() > max {
+            return Err(StorageError::InvalidData(format!(
+                "object of {} bytes is larger than one raw IPFS block ({max} bytes); \
+                 only Kubo can assign its CID",
+                data.len()
+            )));
+        }
+        Ok(wrfcoin_storage_common::hashing::ipfs_content_id(data).hash)
     }
 
-    /// Require that `data` re-imports (Kubo `add?only-hash=true`, the same default import parameters
-    /// as `store`) to exactly `expected_cid`. A mismatch is [`StorageError::IntegrityMismatch`]; an
+    /// Require that `data` re-imports (Kubo `add?only-hash=true`, under the import profile that
+    /// produced `expected_cid`: legacy defaults for `Qm...`, the raw-CIDv1 profile otherwise) to
+    /// exactly `expected_cid`. A mismatch is [`StorageError::IntegrityMismatch`]; an
     /// unreachable or erroring Kubo is an error, never an unverified success. Without a Kubo client
     /// there is nothing to verify against and this refuses.
     pub async fn verify_retrieved(
@@ -89,7 +100,10 @@ impl IpfsStorageProvider {
         let client = self.http_client.as_ref().ok_or_else(|| {
             StorageError::ProviderError("no Kubo client to verify retrieved content".to_string())
         })?;
-        let computed = client.add_only_hash(data.to_vec()).await?;
+        // Re-import under the profile the CID was made with, so content stored as CIDv0 before the
+        // raw-CIDv1 profile still verifies after a cache miss.
+        let profile = crate::http_client::ImportProfile::for_cid(expected_cid);
+        let computed = client.add_only_hash_with(data.to_vec(), profile).await?;
         if computed != expected_cid {
             return Err(StorageError::IntegrityMismatch(format!(
                 "retrieved content hashes to {computed}, requested {expected_cid}"
@@ -107,17 +121,20 @@ impl IpfsStorageProvider {
 #[async_trait]
 impl StorageProvider for IpfsStorageProvider {
     async fn store(&self, data: &[u8], _metadata: &Metadata) -> Result<ContentId, StorageError> {
-        let local_hash = Self::compute_hash(data);
-
-        // Try HTTP upload if available. Use the real CID from Kubo when possible.
-        let final_hash = if let Some(ref client) = self.http_client {
-            match client.add(data.to_vec()).await {
+        // Use the real CID from Kubo when a client is available. Every path that names content
+        // locally (no client at all, or optional Kubo unreachable) goes through `local_cid`, which
+        // refuses objects whose Kubo CID it cannot compute.
+        let final_hash = match self.http_client {
+            Some(ref client) => match client.add(data.to_vec()).await {
                 Ok(resp) => resp.hash,
                 Err(error) if self.require_kubo => return Err(error),
-                Err(_) => local_hash.clone(),
-            }
-        } else {
-            local_hash.clone()
+                // Keep the connection error for oversized objects: it says why Kubo was needed.
+                Err(error) if data.len() > wrfcoin_storage_common::hashing::RAW_BLOCK_MAX => {
+                    return Err(error)
+                }
+                Err(_) => Self::local_cid(data)?,
+            },
+            None => Self::local_cid(data)?,
         };
 
         let content_id = ContentId {
@@ -258,7 +275,7 @@ mod tests {
         let meta = test_metadata();
         let cid = provider.store(data, &meta).await.unwrap();
         assert_eq!(cid.provider, "ipfs");
-        assert!(cid.hash.starts_with("Qm"));
+        assert!(cid.hash.starts_with("bafkrei"));
 
         let retrieved = provider.retrieve(&cid).await.unwrap();
         assert_eq!(retrieved, data);

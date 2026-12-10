@@ -6,6 +6,33 @@ use wrfcoin_storage_common::StorageError;
 
 use crate::config::IpfsConfig;
 
+/// Import parameters for every `add`: CIDv1, raw leaves, 1 MiB chunks. An object of at most
+/// [`wrfcoin_storage_common::hashing::RAW_BLOCK_MAX`] bytes becomes ONE raw block whose CID is
+/// [`wrfcoin_storage_common::hashing::raw_cid_v1`] of its bytes (verifiable offline with SHA-256).
+/// Larger objects become a dag-pb root over raw leaves; those are verified by re-importing.
+pub const KUBO_ADD_PARAMS: &str = "cid-version=1&raw-leaves=true&chunker=size-1048576";
+
+/// How content was imported into Kubo, which decides the CID a re-import yields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportProfile {
+    /// Current profile, [`KUBO_ADD_PARAMS`]: CIDv1 (`b...`).
+    RawCidV1,
+    /// Kubo defaults used before the raw-CIDv1 profile: CIDv0 (`Qm...`, dag-pb, 256 KiB chunks).
+    /// Only for re-verifying content stored back then; new content is never added this way.
+    LegacyCidV0,
+}
+
+impl ImportProfile {
+    /// The profile under which `cid` was produced: `Qm...` is CIDv0 (legacy), anything else current.
+    pub fn for_cid(cid: &str) -> Self {
+        if cid.starts_with("Qm") {
+            Self::LegacyCidV0
+        } else {
+            Self::RawCidV1
+        }
+    }
+}
+
 /// Response from the Kubo `/api/v0/add` endpoint.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -67,7 +94,7 @@ impl KuboClient {
 
     /// Upload data to IPFS via `POST /api/v0/add`.
     pub async fn add(&self, data: Vec<u8>) -> Result<AddResponse, StorageError> {
-        let url = format!("{}/api/v0/add", self.base_url);
+        let url = format!("{}/api/v0/add?{KUBO_ADD_PARAMS}", self.base_url);
         let part = reqwest::multipart::Part::bytes(data).file_name("data");
         let form = reqwest::multipart::Form::new().part("file", part);
         let resp = self
@@ -89,11 +116,27 @@ impl KuboClient {
 
     /// Compute the CID Kubo would assign to `data` without storing it
     /// (`POST /api/v0/add?only-hash=true`). It uses the same import parameters as
-    /// [`KuboClient::add`] (Kubo defaults, UnixFS/dag-pb), so for content this node stored the
-    /// result equals the CID `add` returned. A UnixFS CID is not the raw SHA-256 of the file
-    /// bytes, so integrity is checked by re-importing, never by comparing a raw digest.
+    /// [`KuboClient::add`] ([`KUBO_ADD_PARAMS`]), so for content this node stored the result equals
+    /// the CID `add` returned. Objects over 1 MiB get a dag-pb root, which is not a raw digest, so
+    /// integrity is checked by re-importing.
     pub async fn add_only_hash(&self, data: Vec<u8>) -> Result<String, StorageError> {
-        let url = format!("{}/api/v0/add?only-hash=true", self.base_url);
+        self.add_only_hash_with(data, ImportProfile::RawCidV1).await
+    }
+
+    /// [`KuboClient::add_only_hash`] under an explicit import profile. Use
+    /// [`ImportProfile::for_cid`] to re-verify content stored under either profile.
+    pub async fn add_only_hash_with(
+        &self,
+        data: Vec<u8>,
+        profile: ImportProfile,
+    ) -> Result<String, StorageError> {
+        let url = match profile {
+            ImportProfile::RawCidV1 => format!(
+                "{}/api/v0/add?only-hash=true&{KUBO_ADD_PARAMS}",
+                self.base_url
+            ),
+            ImportProfile::LegacyCidV0 => format!("{}/api/v0/add?only-hash=true", self.base_url),
+        };
         let part = reqwest::multipart::Part::bytes(data).file_name("data");
         let form = reqwest::multipart::Form::new().part("file", part);
         let resp = self

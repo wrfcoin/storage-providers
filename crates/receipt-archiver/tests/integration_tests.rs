@@ -139,8 +139,8 @@ async fn test_cid_computation_correctness() {
     // Verify CID format
     assert_eq!(cid1.provider, "ipfs", "provider must be ipfs");
     assert!(
-        cid1.hash.starts_with("Qm"),
-        "IPFS CID must start with Qm, got: {}",
+        cid1.hash.starts_with("bafkrei"),
+        "IPFS CID must be a CIDv1 raw block (bafkrei...), got: {}",
         cid1.hash
     );
 

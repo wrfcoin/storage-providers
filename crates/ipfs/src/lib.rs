@@ -6,4 +6,5 @@ pub mod pinning;
 pub mod provider;
 
 pub use config::IpfsConfig;
+pub use http_client::{ImportProfile, KUBO_ADD_PARAMS};
 pub use provider::IpfsStorageProvider;
