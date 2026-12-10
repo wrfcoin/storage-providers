@@ -77,8 +77,9 @@ impl IpfsStorageProvider {
         wrfcoin_storage_common::hashing::ipfs_content_id(data).hash
     }
 
-    /// Require that `data` re-imports (Kubo `add?only-hash=true`, the same default import parameters
-    /// as `store`) to exactly `expected_cid`. A mismatch is [`StorageError::IntegrityMismatch`]; an
+    /// Require that `data` re-imports (Kubo `add?only-hash=true`, under the import profile that
+    /// produced `expected_cid`: legacy defaults for `Qm...`, the raw-CIDv1 profile otherwise) to
+    /// exactly `expected_cid`. A mismatch is [`StorageError::IntegrityMismatch`]; an
     /// unreachable or erroring Kubo is an error, never an unverified success. Without a Kubo client
     /// there is nothing to verify against and this refuses.
     pub async fn verify_retrieved(
@@ -89,7 +90,10 @@ impl IpfsStorageProvider {
         let client = self.http_client.as_ref().ok_or_else(|| {
             StorageError::ProviderError("no Kubo client to verify retrieved content".to_string())
         })?;
-        let computed = client.add_only_hash(data.to_vec()).await?;
+        // Re-import under the profile the CID was made with, so content stored as CIDv0 before the
+        // raw-CIDv1 profile still verifies after a cache miss.
+        let profile = crate::http_client::ImportProfile::for_cid(expected_cid);
+        let computed = client.add_only_hash_with(data.to_vec(), profile).await?;
         if computed != expected_cid {
             return Err(StorageError::IntegrityMismatch(format!(
                 "retrieved content hashes to {computed}, requested {expected_cid}"
@@ -114,6 +118,12 @@ impl StorageProvider for IpfsStorageProvider {
             match client.add(data.to_vec()).await {
                 Ok(resp) => resp.hash,
                 Err(error) if self.require_kubo => return Err(error),
+                // Without Kubo we may only name content by the CID Kubo would assign to it, and we
+                // can compute that only for a single raw block. A larger object would get a
+                // dag-pb root from Kubo, so refuse it rather than hand out an ID that changes.
+                Err(error) if data.len() > wrfcoin_storage_common::hashing::RAW_BLOCK_MAX => {
+                    return Err(error)
+                }
                 Err(_) => local_hash.clone(),
             }
         } else {
