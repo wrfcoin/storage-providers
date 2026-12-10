@@ -8,6 +8,9 @@
 #   4. a tampered copy is refused.
 # Starts ONE container (API bound to 127.0.0.1 only, --offline: no peers, nothing leaves the host) and
 # removes exactly that container on exit. Never pushes images.
+# All files go in a NEW directory this run creates under WORK_DIR (printed as "run dir"); nothing that
+# was already in WORK_DIR is changed or removed. Bookkeeping (manifest, CID list, logs) and archive
+# objects live in separate subdirectories, so an object may be called manifest.json or cids.txt.
 #   bash scripts/archive-prototype.sh INPUT_DIR WORK_DIR
 set -u
 INPUT=${1:?usage: archive-prototype.sh INPUT_DIR WORK_DIR}
@@ -19,24 +22,30 @@ PORT=${KUBO_HOST_PORT:-$((17000 + RANDOM % 2000))}
 VERIFY="$(cd "$(dirname "$0")" && pwd)/archive_verify.py"
 # One block per object: raw leaves, CIDv1, a chunk as large as the block cap.
 ADD_PARAMS="cid-version=1&raw-leaves=true&chunker=size-1048576&pin=true"
-mkdir -p "$WORK/ipfs" "$WORK/readback" || exit 1
 fail() { echo "STOP: $*"; exit 1; }
+mkdir -p "$WORK" || fail "mkdir $WORK"
+RUN=$(mktemp -d "$WORK/run-$STAMP-XXXXXX") || fail "mktemp in $WORK"
+META="$RUN/meta"          # manifest, CID list, tamper log
+OBJECTS="$RUN/objects"    # objects read back from Kubo
+TAMPERED="$RUN/tampered"  # copy of the objects with one byte changed
+mkdir "$RUN/ipfs" "$META" "$OBJECTS" "$TAMPERED" || fail "mkdir in $RUN"
+echo "== run dir $RUN"
 
 echo "== start $NAME ($IMAGE) api=127.0.0.1:$PORT (offline)"
-# Cleanup is armed only once Docker has created OUR container, and removes it by the id it returned,
-# so a failed start can never remove a container that belongs to another run.
-CONTAINER_ID=$(docker run -d --name "$NAME" -p "127.0.0.1:$PORT:5001" -v "$WORK/ipfs:/data/ipfs" \
-  "$IMAGE" daemon --offline) || {
-  # A failed start can leave a created container; its name is unique to this run (pid + random).
-  docker rm -f "$NAME" > /dev/null 2>&1; fail "docker run"; }
+# Create, then start. Cleanup is armed only after `docker create` returned OUR container's id and
+# removes by that id, so no failure path can remove a container that another run (or anyone) owns.
+CONTAINER_ID=$(docker create --name "$NAME" -p "127.0.0.1:$PORT:5001" -v "$RUN/ipfs:/data/ipfs" \
+  "$IMAGE" daemon --offline) || fail "docker create"
+[ -n "$CONTAINER_ID" ] || fail "docker create returned no id"
 cleanup() { docker rm -f "$CONTAINER_ID" > /dev/null 2>&1 && echo "removed container $NAME"; }
 trap cleanup EXIT
+docker start "$CONTAINER_ID" > /dev/null || fail "docker start"
 wait_api() {
   for _ in $(seq 1 60); do
     curl -fsS -m 2 -X POST "http://127.0.0.1:$PORT/api/v0/version" > /dev/null 2>&1 && return 0
     sleep 1
   done
-  docker logs "$NAME" 2>&1 | tail -20; fail "kubo API did not come up"
+  docker logs "$CONTAINER_ID" 2>&1 | tail -20; fail "kubo API did not come up"
 }
 wait_api
 API="http://127.0.0.1:$PORT/api/v0"
@@ -59,33 +68,33 @@ done
 [ "$mismatch" = 0 ] || fail "local and Kubo CIDs differ"
 
 echo "== manifest"
-manifest_cid=$(python3 -I "$VERIFY" manifest "$WORK/manifest.json" "${FILES[@]}" | cut -d' ' -f1) || fail manifest
-kubo_manifest=$(add "$WORK/manifest.json") || fail "kubo add manifest"
+manifest_cid=$(python3 -I "$VERIFY" manifest "$META/manifest.json" "${FILES[@]}" | cut -d' ' -f1) || fail manifest
+kubo_manifest=$(add "$META/manifest.json") || fail "kubo add manifest"
 [ "$manifest_cid" = "$kubo_manifest" ] || fail "manifest CID local=$manifest_cid kubo=$kubo_manifest"
 echo "MANIFEST $manifest_cid (this 36-byte CID is what a chain anchor would carry)"
 
 echo "== restart Kubo, then read back by CID only"
-docker restart "$NAME" > /dev/null || fail restart
+docker restart "$CONTAINER_ID" > /dev/null || fail restart
 wait_api
-curl -fsS -m 30 -X POST "$API/cat?arg=$manifest_cid" -o "$WORK/readback/manifest.json" || fail "cat manifest"
-python3 -I "$VERIFY" verify "$manifest_cid" "$WORK/readback/manifest.json" || fail "manifest bytes"
-python3 -I - "$WORK/readback/manifest.json" > "$WORK/readback/cids.txt" <<'EOF' || fail "parse manifest"
+curl -fsS -m 30 -X POST "$API/cat?arg=$manifest_cid" -o "$META/readback-manifest.json" || fail "cat manifest"
+python3 -I "$VERIFY" verify "$manifest_cid" "$META/readback-manifest.json" || fail "manifest bytes"
+python3 -I - "$META/readback-manifest.json" > "$META/cids.txt" <<'EOF' || fail "parse manifest"
 import json, sys
 for e in json.load(open(sys.argv[1]))["entries"]:
     print(e["cid"], e["name"])
 EOF
 while read -r cid name; do
-  curl -fsS -m 30 -X POST "$API/cat?arg=$cid" -o "$WORK/readback/$name" || fail "cat $cid"
-done < "$WORK/readback/cids.txt"
+  curl -fsS -m 30 -X POST "$API/cat?arg=$cid" -o "$OBJECTS/$name" || fail "cat $cid"
+done < "$META/cids.txt"
 
 echo "== offline verify (no Kubo involved)"
-python3 -I "$VERIFY" check-manifest "$WORK/readback/manifest.json" "$WORK/readback" || fail "readback verify"
+python3 -I "$VERIFY" check-manifest "$META/readback-manifest.json" "$OBJECTS" || fail "readback verify"
 
 echo "== tamper check"
-rm -rf "$WORK/tampered" && mkdir -p "$WORK/tampered" && cp "$WORK/readback/"* "$WORK/tampered/" && rm -f "$WORK/tampered/cids.txt"
+cp -a -- "$OBJECTS/." "$TAMPERED/" || fail "copy objects for the tamper check"
 # Pick the first manifest entry by its full name (names may contain spaces), change one byte of
 # exactly that file, and require the checker to fail on exactly that entry's CID.
-target=$(python3 -I - "$WORK/readback/manifest.json" "$WORK/tampered" <<'EOF2'
+target=$(python3 -I - "$META/readback-manifest.json" "$TAMPERED" <<'EOF2'
 import json, os, sys
 entry = json.load(open(sys.argv[1]))["entries"][0]
 path = os.path.join(sys.argv[2], entry["name"])
@@ -95,9 +104,9 @@ assert open(path, "rb").read() != data
 print(entry["cid"] + " " + entry["name"])
 EOF2
 ) || fail "could not tamper with the first object"
-if python3 -I "$VERIFY" check-manifest "$WORK/readback/manifest.json" "$WORK/tampered" > "$WORK/tamper.log" 2>&1; then
+if python3 -I "$VERIFY" check-manifest "$META/readback-manifest.json" "$TAMPERED" > "$META/tamper.log" 2>&1; then
   fail "tampered object was accepted"
 fi
-grep -qxF "FAIL $target" "$WORK/tamper.log" || fail "checker did not reject the tampered entry ($target)"
+grep -qxF "FAIL $target" "$META/tamper.log" || fail "checker did not reject the tampered entry ($target)"
 echo "FAIL $target (refused, as expected)"
 echo "ARCHIVE_PROTOTYPE_OK objects=${#FILES[@]} manifest=$manifest_cid"
