@@ -3,7 +3,8 @@
 # The stand-in Kubo stores objects by the CID archive_verify.py computes, so the round trip is real
 # apart from the daemon. Checks:
 #   1. a normal run passes (a name with a space included) and nothing that was already in WORK_DIR is
-#      changed or removed; objects named manifest.json / cids.txt also pass;
+#      changed or removed; objects named manifest.json / cids.txt also pass, and the tamper check
+#      works when the first object is exactly 1 MiB or empty;
 #   2. a failed `docker create` (e.g. the name is taken) removes no container at all;
 #   3. a failed `docker start` (e.g. the port is taken) removes only the container this run created.
 #   bash scripts/archive_prototype_test.sh
@@ -95,6 +96,19 @@ check "removes the container it created" cmp -s "$T/ok/created" "$T/ok/removed"
 # 1b. Objects may be called manifest.json or cids.txt (bookkeeping lives elsewhere).
 INPUT_DIR="$T/input_names" run_case names
 check "objects named like bookkeeping files pass" grep -q '^ARCHIVE_PROTOTYPE_OK objects=3 ' <<< "$OUT"
+[ "$RC" = 0 ] || printf '%s\n' "$OUT"
+
+# 1c. The tamper check works when the first object is exactly the 1 MiB limit, or empty.
+mkdir -p "$T/input_limit" "$T/input_empty"
+head -c 1048576 /dev/zero | tr '\0' 'x' > "$T/input_limit/0-at-limit.bin"
+printf '{"epoch":4}' > "$T/input_limit/receipt-4.json"
+: > "$T/input_empty/0-empty.bin"
+printf '{"epoch":5}' > "$T/input_empty/receipt-5.json"
+INPUT_DIR="$T/input_limit" run_case limit
+check "first object of exactly 1 MiB passes the tamper check" grep -q '^ARCHIVE_PROTOTYPE_OK objects=2 ' <<< "$OUT"
+[ "$RC" = 0 ] || printf '%s\n' "$OUT"
+INPUT_DIR="$T/input_empty" run_case empty
+check "empty first object passes the tamper check" grep -q '^ARCHIVE_PROTOTYPE_OK objects=2 ' <<< "$OUT"
 [ "$RC" = 0 ] || printf '%s\n' "$OUT"
 
 # 2. `docker create` fails (name already in use): nothing may be removed.

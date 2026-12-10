@@ -93,13 +93,15 @@ python3 -I "$VERIFY" check-manifest "$META/readback-manifest.json" "$OBJECTS" ||
 echo "== tamper check"
 cp -a -- "$OBJECTS/." "$TAMPERED/" || fail "copy objects for the tamper check"
 # Pick the first manifest entry by its full name (names may contain spaces), change one byte of
-# exactly that file, and require the checker to fail on exactly that entry's CID.
+# exactly that file, and require the checker to fail on exactly that entry's CID. Flip a byte so the
+# size stays the same (a 1 MiB object must stay within the size limit and fail on its digest);
+# only an empty object gets a byte appended.
 target=$(python3 -I - "$META/readback-manifest.json" "$TAMPERED" <<'EOF2'
 import json, os, sys
 entry = json.load(open(sys.argv[1]))["entries"][0]
 path = os.path.join(sys.argv[2], entry["name"])
 data = open(path, "rb").read()
-open(path, "wb").write(data + b" ")
+open(path, "wb").write(bytes([data[0] ^ 0x01]) + data[1:] if data else b" ")
 assert open(path, "rb").read() != data
 print(entry["cid"] + " " + entry["name"])
 EOF2
