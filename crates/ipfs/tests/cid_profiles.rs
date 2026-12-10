@@ -3,7 +3,8 @@
 //! * A legacy CIDv0 (`Qm...`, stored before the raw-CIDv1 import profile) must still verify after a
 //!   cache miss: re-import uses Kubo's legacy defaults for it, the raw-CIDv1 profile otherwise.
 //! * Without a reachable Kubo, the provider may only invent a CID that Kubo would assign to the same
-//!   bytes: objects up to `RAW_BLOCK_MAX` (one raw block). Larger objects are refused.
+//!   bytes: objects up to `RAW_BLOCK_MAX` (one raw block). Larger objects are refused. This holds
+//!   whether Kubo is unreachable, client setup failed, or the provider is in-memory.
 //!
 //! The Kubo stand-in is a tiny HTTP server on 127.0.0.1 that answers `add?only-hash=true` with a
 //! CID that depends only on whether the request carried the raw-CIDv1 import parameters.
@@ -136,4 +137,43 @@ async fn unreachable_kubo_fallback_stops_at_the_raw_block_limit() {
         provider.store(&over, &metadata(over.len())).await.is_err(),
         "without Kubo, a multi-block object has no CID we can compute: refuse it"
     );
+}
+
+/// Stores exactly `RAW_BLOCK_MAX` bytes (CID must equal `raw_cid_v1`) and one byte more (refused).
+async fn assert_local_cids_stop_at_the_raw_block_limit(provider: &IpfsStorageProvider, mode: &str) {
+    let at_limit = vec![9u8; RAW_BLOCK_MAX];
+    let id = provider
+        .store(&at_limit, &metadata(at_limit.len()))
+        .await
+        .unwrap_or_else(|e| panic!("{mode}: exactly RAW_BLOCK_MAX bytes is one raw block: {e}"));
+    assert_eq!(id.hash, raw_cid_v1(&at_limit), "{mode}");
+
+    let over = vec![9u8; RAW_BLOCK_MAX + 1];
+    let result = provider.store(&over, &metadata(over.len())).await;
+    assert!(
+        result.is_err(),
+        "{mode}: a multi-block object has no CID we can compute locally, got {result:?}"
+    );
+    assert!(
+        !provider
+            .exists(&wrfcoin_storage_common::hashing::ipfs_content_id(&over))
+            .await
+            .unwrap(),
+        "{mode}: a refused object must not be cached under a raw CID"
+    );
+}
+
+#[tokio::test]
+async fn in_memory_provider_stops_at_the_raw_block_limit() {
+    let provider = IpfsStorageProvider::new_in_memory(IpfsConfig::default());
+    assert_local_cids_stop_at_the_raw_block_limit(&provider, "new_in_memory").await;
+}
+
+#[tokio::test]
+async fn failed_client_setup_stops_at_the_raw_block_limit() {
+    // An empty API token makes Kubo client setup fail, so `new` (optional Kubo) has no client.
+    let mut config = IpfsConfig::unauthenticated("http://127.0.0.1:1".into());
+    config.api_token = Some(String::new());
+    let provider = IpfsStorageProvider::new(config);
+    assert_local_cids_stop_at_the_raw_block_limit(&provider, "new without a client").await;
 }

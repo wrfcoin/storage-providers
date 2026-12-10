@@ -72,9 +72,19 @@ impl IpfsStorageProvider {
         }
     }
 
-    /// Compute a content hash using SHA-256.
-    fn compute_hash(data: &[u8]) -> String {
-        wrfcoin_storage_common::hashing::ipfs_content_id(data).hash
+    /// The CID Kubo would assign to `data`, computed locally. That is only possible for a single
+    /// raw block (`data.len() <= RAW_BLOCK_MAX`); a larger object would get a dag-pb root from
+    /// Kubo, so it is refused rather than named by an ID that changes once Kubo stores it.
+    fn local_cid(data: &[u8]) -> Result<String, StorageError> {
+        let max = wrfcoin_storage_common::hashing::RAW_BLOCK_MAX;
+        if data.len() > max {
+            return Err(StorageError::InvalidData(format!(
+                "object of {} bytes is larger than one raw IPFS block ({max} bytes); \
+                 only Kubo can assign its CID",
+                data.len()
+            )));
+        }
+        Ok(wrfcoin_storage_common::hashing::ipfs_content_id(data).hash)
     }
 
     /// Require that `data` re-imports (Kubo `add?only-hash=true`, under the import profile that
@@ -111,23 +121,20 @@ impl IpfsStorageProvider {
 #[async_trait]
 impl StorageProvider for IpfsStorageProvider {
     async fn store(&self, data: &[u8], _metadata: &Metadata) -> Result<ContentId, StorageError> {
-        let local_hash = Self::compute_hash(data);
-
-        // Try HTTP upload if available. Use the real CID from Kubo when possible.
-        let final_hash = if let Some(ref client) = self.http_client {
-            match client.add(data.to_vec()).await {
+        // Use the real CID from Kubo when a client is available. Every path that names content
+        // locally (no client at all, or optional Kubo unreachable) goes through `local_cid`, which
+        // refuses objects whose Kubo CID it cannot compute.
+        let final_hash = match self.http_client {
+            Some(ref client) => match client.add(data.to_vec()).await {
                 Ok(resp) => resp.hash,
                 Err(error) if self.require_kubo => return Err(error),
-                // Without Kubo we may only name content by the CID Kubo would assign to it, and we
-                // can compute that only for a single raw block. A larger object would get a
-                // dag-pb root from Kubo, so refuse it rather than hand out an ID that changes.
+                // Keep the connection error for oversized objects: it says why Kubo was needed.
                 Err(error) if data.len() > wrfcoin_storage_common::hashing::RAW_BLOCK_MAX => {
                     return Err(error)
                 }
-                Err(_) => local_hash.clone(),
-            }
-        } else {
-            local_hash.clone()
+                Err(_) => Self::local_cid(data)?,
+            },
+            None => Self::local_cid(data)?,
         };
 
         let content_id = ContentId {
