@@ -11,9 +11,9 @@
 use wrfcoin_ipfs::{IpfsConfig, IpfsStorageProvider};
 use wrfcoin_storage_common::{ContentId, Metadata, StorageError, StorageProvider};
 
-/// More than one default UnixFS chunk (256 KiB), so the CID is a dag-pb root, not a raw digest.
+/// More than one 1 MiB chunk (the client's chunk size), so the CID is a dag-pb root, not a raw digest.
 fn blob() -> Vec<u8> {
-    (0..300_000u32)
+    (0..1_200_000u32)
         .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
         .collect()
 }
@@ -59,6 +59,19 @@ async fn real_kubo_round_trip_78() {
             .await
             .expect("intact content re-imports to the same CID");
         eprintln!("REIMPORT intact cid={} same=true", id.hash);
+        // An object of at most RAW_BLOCK_MAX bytes is one raw block: Kubo's CID is the locally
+        // computed raw CIDv1, so anyone can verify it from the bytes alone.
+        let small = b"wrfcoin archive object".to_vec();
+        let small_id = p
+            .store(&small, &metadata())
+            .await
+            .expect("store small via real Kubo");
+        assert_eq!(
+            small_id.hash,
+            wrfcoin_storage_common::hashing::raw_cid_v1(&small),
+            "a single-block object's Kubo CID must equal the local raw CIDv1"
+        );
+        eprintln!("ADD small cid={} raw=true", small_id.hash);
         std::fs::write(&cid_file, &id.hash).expect("write cid file");
     }
 

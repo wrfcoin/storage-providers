@@ -220,7 +220,7 @@ mod tests {
             .expect("archival should succeed");
 
         assert_eq!(cid.provider, "ipfs");
-        assert!(cid.hash.starts_with("Qm"));
+        assert!(cid.hash.starts_with("bafkrei"));
         assert!(arweave_tx.is_none());
 
         // Verify the data was stored.

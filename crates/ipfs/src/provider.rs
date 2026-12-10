@@ -258,7 +258,7 @@ mod tests {
         let meta = test_metadata();
         let cid = provider.store(data, &meta).await.unwrap();
         assert_eq!(cid.provider, "ipfs");
-        assert!(cid.hash.starts_with("Qm"));
+        assert!(cid.hash.starts_with("bafkrei"));
 
         let retrieved = provider.retrieve(&cid).await.unwrap();
         assert_eq!(retrieved, data);

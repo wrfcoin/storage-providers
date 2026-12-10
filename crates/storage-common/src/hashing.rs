@@ -12,19 +12,52 @@ pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Generate an IPFS CIDv0-style content ID.
+/// Largest object stored as a single raw IPFS block (Kubo chunk size and bitswap block limit).
+/// Up to this size, the CID Kubo assigns under the client's import parameters equals [`raw_cid_v1`].
+pub const RAW_BLOCK_MAX: usize = 1 << 20;
+
+/// CIDv1 of `data` as one raw block: multibase `b` (base32, lowercase, no padding) over
+/// `0x01` (CIDv1) `0x55` (raw codec) `0x12 0x20` (sha2-256, 32 bytes) + SHA-256(data).
 ///
-/// Format: `Qm` + base58(0x12 0x20 + SHA-256(data))
-/// The 0x12 0x20 prefix is the multihash header for SHA-256, 32 bytes.
-pub fn ipfs_content_id(data: &[u8]) -> ContentId {
+/// The CID is just the SHA-256 of the bytes, so anyone holding them can verify it offline. It is the
+/// CID Kubo returns for `add?cid-version=1&raw-leaves=true&chunker=size-1048576` when
+/// `data.len() <= RAW_BLOCK_MAX` (`bafkrei...`).
+pub fn raw_cid_v1(data: &[u8]) -> String {
     let digest = sha256_digest(data);
-    let mut multihash = Vec::with_capacity(34);
-    multihash.push(0x12); // SHA-256 function code
-    multihash.push(0x20); // 32-byte digest length
-    multihash.extend_from_slice(&digest);
+    let mut binary = Vec::with_capacity(36);
+    binary.extend_from_slice(&[0x01, 0x55, 0x12, 0x20]);
+    binary.extend_from_slice(&digest);
+    format!("b{}", base32_lower(&binary))
+}
+
+/// RFC 4648 base32, lowercase alphabet, no padding (the multibase `b` encoding).
+fn base32_lower(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut out = String::with_capacity(bytes.len().div_ceil(5) * 8);
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for &byte in bytes {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[((buffer >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHABET[((buffer << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+/// IPFS content ID of `data`: a CIDv1 raw block ([`raw_cid_v1`]).
+///
+/// This is a real CID: for `data.len() <= RAW_BLOCK_MAX` it equals what Kubo returns for the same
+/// bytes under the client's import parameters, and any gateway can serve it. (It used to be a
+/// `Qm` + base58 multihash of the raw bytes, which no IPFS node ever assigns to those bytes.)
+pub fn ipfs_content_id(data: &[u8]) -> ContentId {
     ContentId {
         provider: "ipfs".to_string(),
-        hash: format!("Qm{}", bs58::encode(&multihash).into_string()),
+        hash: raw_cid_v1(data),
     }
 }
 
@@ -43,8 +76,7 @@ pub fn filecoin_content_id(data: &[u8]) -> ContentId {
 ///
 /// The CID is derived from the deterministic `serde_json` serialization of the
 /// report, making it verifiable by any consumer (mobile, backend, smart contracts)
-/// that holds the same report. The hash format is IPFS CIDv0-style (SHA-256 with
-/// multihash prefix).
+/// that holds the same report. The hash format is an IPFS CIDv1 raw block (see [`raw_cid_v1`]).
 ///
 /// # Errors
 ///
@@ -98,7 +130,32 @@ mod tests {
     fn test_ipfs_content_id_prefix() {
         let cid = ipfs_content_id(b"test");
         assert_eq!(cid.provider, "ipfs");
-        assert!(cid.hash.starts_with("Qm"), "got: {}", cid.hash);
+        assert!(cid.hash.starts_with("bafkrei"), "got: {}", cid.hash);
+    }
+
+    /// Known answers taken from Kubo v0.24.0 (`ipfs add --cid-version=1 --raw-leaves
+    /// --chunker=size-1048576`) for these exact bytes.
+    #[test]
+    fn test_raw_cid_v1_matches_kubo_known_answers() {
+        assert_eq!(
+            raw_cid_v1(b""),
+            "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+        );
+        assert_eq!(
+            raw_cid_v1(b"hello"),
+            "bafkreibm6jg3ux5qumhcn2b3flc3tyu6dmlb4xa7u5bf44yegnrjhc4yeq"
+        );
+        assert_eq!(ipfs_content_id(b"hello").hash, raw_cid_v1(b"hello"));
+    }
+
+    #[test]
+    fn test_raw_cid_v1_shape() {
+        let cid = raw_cid_v1(b"test");
+        // 'b' + base32(36 bytes) without padding = 1 + 58 characters.
+        assert_eq!(cid.len(), 59, "got: {cid}");
+        assert!(cid[1..]
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || (b'2'..=b'7').contains(&c)));
     }
 
     #[test]
@@ -153,7 +210,7 @@ mod tests {
     fn test_observation_content_id_is_ipfs_prefixed() {
         let cid = observation_content_id(&sample_report()).unwrap();
         assert_eq!(cid.provider, "ipfs");
-        assert!(cid.hash.starts_with("Qm"), "got: {}", cid.hash);
+        assert!(cid.hash.starts_with("bafkrei"), "got: {}", cid.hash);
     }
 
     #[test]
