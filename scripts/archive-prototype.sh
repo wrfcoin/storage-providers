@@ -14,19 +14,23 @@ INPUT=${1:?usage: archive-prototype.sh INPUT_DIR WORK_DIR}
 WORK=${2:?usage: archive-prototype.sh INPUT_DIR WORK_DIR}
 IMAGE=${KUBO_IMAGE:-ipfs/kubo:v0.24.0}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-NAME="sp-archive-proto-$STAMP"
+NAME="sp-archive-proto-$STAMP-$$-$RANDOM"
 PORT=${KUBO_HOST_PORT:-$((17000 + RANDOM % 2000))}
 VERIFY="$(cd "$(dirname "$0")" && pwd)/archive_verify.py"
 # One block per object: raw leaves, CIDv1, a chunk as large as the block cap.
 ADD_PARAMS="cid-version=1&raw-leaves=true&chunker=size-1048576&pin=true"
-cleanup() { docker rm -f "$NAME" > /dev/null 2>&1 && echo "removed container $NAME"; }
-trap cleanup EXIT
 mkdir -p "$WORK/ipfs" "$WORK/readback" || exit 1
 fail() { echo "STOP: $*"; exit 1; }
 
 echo "== start $NAME ($IMAGE) api=127.0.0.1:$PORT (offline)"
-docker run -d --name "$NAME" -p "127.0.0.1:$PORT:5001" -v "$WORK/ipfs:/data/ipfs" \
-  "$IMAGE" daemon --offline > /dev/null || fail "docker run"
+# Cleanup is armed only once Docker has created OUR container, and removes it by the id it returned,
+# so a failed start can never remove a container that belongs to another run.
+CONTAINER_ID=$(docker run -d --name "$NAME" -p "127.0.0.1:$PORT:5001" -v "$WORK/ipfs:/data/ipfs" \
+  "$IMAGE" daemon --offline) || {
+  # A failed start can leave a created container; its name is unique to this run (pid + random).
+  docker rm -f "$NAME" > /dev/null 2>&1; fail "docker run"; }
+cleanup() { docker rm -f "$CONTAINER_ID" > /dev/null 2>&1 && echo "removed container $NAME"; }
+trap cleanup EXIT
 wait_api() {
   for _ in $(seq 1 60); do
     curl -fsS -m 2 -X POST "http://127.0.0.1:$PORT/api/v0/version" > /dev/null 2>&1 && return 0
@@ -78,11 +82,22 @@ echo "== offline verify (no Kubo involved)"
 python3 -I "$VERIFY" check-manifest "$WORK/readback/manifest.json" "$WORK/readback" || fail "readback verify"
 
 echo "== tamper check"
-first=$(head -1 "$WORK/readback/cids.txt" | cut -d' ' -f2)
-mkdir -p "$WORK/tampered" && cp "$WORK/readback/"* "$WORK/tampered/" && rm -f "$WORK/tampered/cids.txt"
-printf ' ' >> "$WORK/tampered/$first"
+rm -rf "$WORK/tampered" && mkdir -p "$WORK/tampered" && cp "$WORK/readback/"* "$WORK/tampered/" && rm -f "$WORK/tampered/cids.txt"
+# Pick the first manifest entry by its full name (names may contain spaces), change one byte of
+# exactly that file, and require the checker to fail on exactly that entry's CID.
+target=$(python3 -I - "$WORK/readback/manifest.json" "$WORK/tampered" <<'EOF2'
+import json, os, sys
+entry = json.load(open(sys.argv[1]))["entries"][0]
+path = os.path.join(sys.argv[2], entry["name"])
+data = open(path, "rb").read()
+open(path, "wb").write(data + b" ")
+assert open(path, "rb").read() != data
+print(entry["cid"] + " " + entry["name"])
+EOF2
+) || fail "could not tamper with the first object"
 if python3 -I "$VERIFY" check-manifest "$WORK/readback/manifest.json" "$WORK/tampered" > "$WORK/tamper.log" 2>&1; then
   fail "tampered object was accepted"
 fi
-grep FAIL "$WORK/tamper.log"
+grep -qxF "FAIL $target" "$WORK/tamper.log" || fail "checker did not reject the tampered entry ($target)"
+echo "FAIL $target (refused, as expected)"
 echo "ARCHIVE_PROTOTYPE_OK objects=${#FILES[@]} manifest=$manifest_cid"

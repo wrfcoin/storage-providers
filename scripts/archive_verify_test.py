@@ -48,6 +48,48 @@ class ArchiveVerifyTest(unittest.TestCase):
                 handle.write(b"x")
             self.assertEqual(av.check_manifest(manifest, d), 1)
 
+    def _check(self, manifest_obj, files):
+        """Write files and a manifest (bytes as given) into a temp dir; return check_manifest's exit."""
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            for name, body in files.items():
+                with open(os.path.join(d, name), "wb") as handle:
+                    handle.write(body)
+            path = os.path.join(d, "manifest.json")
+            with open(path, "w") as handle:
+                json.dump(manifest_obj, handle)
+            try:
+                return av.check_manifest(path, d)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                return 1
+
+    def _entry(self, name, body):
+        import hashlib
+        return {"name": name, "cid": av.raw_cid_v1(body), "sha256": hashlib.sha256(body).hexdigest(),
+                "bytes": len(body)}
+
+    def test_malformed_manifests_refused(self):
+        good = self._entry("a.json", b"1")
+        files = {"a.json": b"1", "b.json": b"2"}
+        cases = {
+            "entries is an object": {"schema": av.MANIFEST_SCHEMA, "entries": {}},
+            "entries is empty": {"schema": av.MANIFEST_SCHEMA, "entries": []},
+            "entries missing": {"schema": av.MANIFEST_SCHEMA},
+            "duplicate names": {"schema": av.MANIFEST_SCHEMA, "entries": [good, dict(good)]},
+            "bytes is a string": {"schema": av.MANIFEST_SCHEMA, "entries": [dict(good, bytes="1")]},
+            "bytes is a bool": {"schema": av.MANIFEST_SCHEMA, "entries": [dict(good, bytes=True)]},
+            "missing cid": {"schema": av.MANIFEST_SCHEMA, "entries": [{k: v for k, v in good.items() if k != "cid"}]},
+            "extra field": {"schema": av.MANIFEST_SCHEMA, "entries": [dict(good, url="http://x")]},
+            "sha256 disagrees with cid": {"schema": av.MANIFEST_SCHEMA,
+                                          "entries": [dict(good, sha256=self._entry("a.json", b"2")["sha256"])]},
+            "entry not an object": {"schema": av.MANIFEST_SCHEMA, "entries": ["a.json"]},
+            "extra top-level key": {"schema": av.MANIFEST_SCHEMA, "entries": [good], "note": 1},
+        }
+        for label, manifest in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self._check(manifest, files), 1, label)
+        self.assertEqual(self._check({"schema": av.MANIFEST_SCHEMA, "entries": [good]}, files), 0)
+
     def test_oversize_refused(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "big")

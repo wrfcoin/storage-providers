@@ -75,18 +75,46 @@ def build_manifest(paths):
     return (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
 
 
+ENTRY_KEYS = {"name", "cid", "sha256", "bytes"}
+
+
+def validate_manifest(manifest) -> None:
+    """Raise ValueError unless `manifest` has exactly the shape build_manifest writes."""
+    if not isinstance(manifest, dict) or set(manifest) != {"schema", "entries"}:
+        raise ValueError("manifest must be an object with exactly 'schema' and 'entries'")
+    if manifest["schema"] != MANIFEST_SCHEMA:
+        raise ValueError("unknown manifest schema")
+    entries = manifest["entries"]
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("'entries' must be a non-empty array")
+    names = set()
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict) or set(entry) != ENTRY_KEYS:
+            raise ValueError(f"entry {index}: must have exactly {sorted(ENTRY_KEYS)}")
+        name, cid, sha, size = entry["name"], entry["cid"], entry["sha256"], entry["bytes"]
+        if not isinstance(name, str) or not name or os.path.basename(name) != name or name in (".", ".."):
+            raise ValueError(f"entry {index}: bad name")
+        if name in names:
+            raise ValueError(f"entry {index}: duplicate name {name}")
+        names.add(name)
+        if not isinstance(cid, str) or not isinstance(sha, str) or len(sha) != 64:
+            raise ValueError(f"entry {index}: bad cid or sha256")
+        if digest_from_cid(cid).hex() != sha:
+            raise ValueError(f"entry {index}: sha256 does not match cid")
+        if type(size) is not int or not 0 <= size <= MAX_BLOCK:
+            raise ValueError(f"entry {index}: bad byte count")
+
+
 def check_manifest(manifest_path: str, directory: str) -> int:
     manifest = json.loads(read_object(manifest_path))
-    if manifest.get("schema") != MANIFEST_SCHEMA:
-        print("FAIL manifest schema", file=sys.stderr)
+    try:
+        validate_manifest(manifest)
+    except ValueError as error:
+        print(f"FAIL manifest: {error}", file=sys.stderr)
         return 1
     bad = 0
     for entry in manifest["entries"]:
         name = entry["name"]
-        if os.path.basename(name) != name:
-            print(f"FAIL {name}: path in manifest name", file=sys.stderr)
-            bad += 1
-            continue
         try:
             data = read_object(os.path.join(directory, name))
         except (OSError, ValueError) as error:
