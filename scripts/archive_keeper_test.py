@@ -19,6 +19,7 @@ import urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import archive_chain as chain  # noqa: E402
+import archive_index  # noqa: E402
 import archive_keeper as keeper  # noqa: E402
 import archive_publish as publish  # noqa: E402
 import archive_station_day as station_day  # noqa: E402
@@ -591,6 +592,117 @@ class ArchiveJobTest(unittest.TestCase):
                     for raw in (STATION_ID, WEB_ID, old):
                         self.assertNotIn(raw, said)
                         self.assertNotIn(raw, "".join(self.site.reads))
+
+
+class PublicIndexTest(unittest.TestCase):
+    NEXT = "2026-12-21"
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root, self.site = folder.name, FakeSite()
+        self.site.tip = 4600  # far enough for two finished days
+        self.store = os.path.join(self.root, "store")
+
+    def day(self, day=DAY, stations=(STATION,)):
+        folder = tempfile.mkdtemp(dir=self.root)
+        self.assertEqual(job.prepare(api_for(self.site), list(stations), day, folder), (len(stations), 0))
+        return folder
+
+    def remake(self, folder, change):
+        """Change the one station file, then make name, address and manifest fit again."""
+        name = next(n for n in os.listdir(folder) if n != "manifest.json")
+        with open(os.path.join(folder, name), "rb") as handle:
+            data = change(handle.read())
+        with open(os.path.join(folder, name), "wb") as handle:
+            handle.write(data)
+        with open(os.path.join(folder, "manifest.json"), "wb") as handle:
+            handle.write(av.build_manifest([os.path.join(folder, name)]))
+        return folder
+
+    def test_days_add_up_and_the_whole_archive_can_be_published(self):
+        first, added = archive_index.add_day(self.store, self.day())
+        self.assertTrue(added)
+        self.assertEqual(archive_index.add_day(self.store, self.day()), (first, False))
+        second, _ = archive_index.add_day(self.store, self.day(self.NEXT))
+        self.assertNotEqual(first, second)
+        with open(os.path.join(self.store, "index.json")) as handle:
+            self.assertEqual([e["name"] for e in json.load(handle)["entries"]],
+                             [f"station-days-{DAY}.json", f"station-days-{self.NEXT}.json"])
+        store = keeper.Store(self.store)
+        self.assertEqual(len(keeper.walk(second, store.read)), 5)
+        self.assertEqual(len(keeper.walk(first, store.read)), 3)  # an older index still works
+        newest = publish.publish(second, store, os.path.join(self.root, "public"), PRIVACY)
+        self.assertEqual((newest["index"], newest["objects"]), (second, 5))
+
+    def test_order_of_days_does_not_matter(self):
+        archive_index.add_day(self.store, self.day())
+        one, _ = archive_index.add_day(self.store, self.day(self.NEXT))
+        other = os.path.join(self.root, "other")
+        archive_index.add_day(other, self.day(self.NEXT))
+        self.assertEqual(archive_index.add_day(other, self.day())[0], one)
+
+    def test_an_archived_day_never_changes(self):
+        index, _ = archive_index.add_day(self.store, self.day())
+        self.site.value = 30
+        with self.assertRaisesRegex(ValueError, "archived days never change"):
+            archive_index.add_day(self.store, self.day())
+        with open(os.path.join(self.store, "index.json"), "rb") as handle:
+            self.assertEqual(av.raw_cid_v1(handle.read()), index)
+
+    def test_only_station_day_files_are_accepted(self):
+        receipt = b'{"receipt_id":"00","claim_hex":"00","included":false}'
+        spaced = lambda data: data.replace(b'{"day"', b'{ "day"', 1)  # noqa: E731
+        extra = lambda data: keeper.canonical({**json.loads(data), "cellId": 1})  # noqa: E731
+        other_day = lambda data: data.replace(DAY.encode(), self.NEXT.encode())  # noqa: E731
+        for change, reason in ((lambda _: receipt, "not a station day"), (spaced, "not a station day"),
+                               (extra, "allow-list"), (other_day, "not a station day")):
+            with self.assertRaisesRegex(ValueError, reason):
+                archive_index.add_day(self.store, self.remake(self.day(), change))
+        self.assertFalse(os.path.exists(self.store))
+
+    def test_folder_and_manifest_must_agree(self):
+        folder = self.day()
+        with open(os.path.join(folder, "notes.txt"), "w") as handle:
+            handle.write("left over")
+        with self.assertRaisesRegex(ValueError, "do not list the same files"):
+            archive_index.add_day(self.store, folder)
+        folder = self.day()
+        with open(os.path.join(folder, f"{STATION}-{DAY}.json"), "ab") as handle:
+            handle.write(b" ")
+        with self.assertRaisesRegex(ValueError, "does not match the manifest"):
+            archive_index.add_day(self.store, folder)
+        mixed, later = self.day(), self.day(self.NEXT)
+        name = f"{STATION}-{self.NEXT}.json"
+        os.rename(os.path.join(later, name), os.path.join(mixed, name))
+        files = [os.path.join(mixed, n) for n in os.listdir(mixed) if n != "manifest.json"]
+        with open(os.path.join(mixed, "manifest.json"), "wb") as handle:
+            handle.write(av.build_manifest(files))
+        with self.assertRaisesRegex(ValueError, "exactly one day"):
+            archive_index.add_day(self.store, mixed)
+
+    def test_alias_day_and_manifest_must_be_well_formed(self):
+        with open(os.path.join(self.day(), f"{STATION}-{DAY}.json")) as handle:
+            good = json.load(handle)
+        for change, reason in (({"station": "Station One"}, "not a station day"), ({"day": "20-12-2026"}, "a day looks")):
+            folder, value = tempfile.mkdtemp(dir=self.root), {**good, **change}
+            path = os.path.join(folder, f"{value['station']}-{value['day']}.json")
+            keeper.write_file(path, keeper.canonical(value))
+            keeper.write_file(os.path.join(folder, "manifest.json"), av.build_manifest([path]))
+            with self.assertRaisesRegex(ValueError, reason):
+                archive_index.add_day(self.store, folder)
+        folder = self.day()
+        with open(os.path.join(folder, "manifest.json"), "ab") as handle:
+            handle.write(b" ")  # same content, another address
+        with self.assertRaisesRegex(ValueError, "no usable manifest"):
+            archive_index.add_day(self.store, folder)
+
+    def test_damaged_store_does_not_grow(self):
+        archive_index.add_day(self.store, self.day())
+        objects = os.path.join(self.store, "objects")
+        os.unlink(os.path.join(objects, sorted(os.listdir(objects))[0]))
+        with self.assertRaises(OSError):
+            archive_index.add_day(self.store, self.day(self.NEXT))
 
 
 class CommandLine(unittest.TestCase):
