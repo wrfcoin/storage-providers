@@ -4,6 +4,10 @@ The format follows Keep a Changelog. This launch entry describes source capabili
 
 ## [Unreleased]
 
+### Added
+
+- Archive keeper, station-day and opt-in archive job scripts: mirror an archive, answer random questions about it from recent block hashes, and rebuild a station's day from public chain reads. Not connected to a live archive.
+
 ### Launch preparation
 
 - Clarify local storage capabilities and unavailable network integrations. ([#90](https://github.com/wrfcoin/storage-providers/pull/90))
