@@ -29,6 +29,13 @@ import archive_verify as av  # noqa: E402
 STATION_ID, STATION = "mob-" + "0123456789abcdef" * 2, "st_83e2024fd9bf"
 WEB_ID, WEB_STATION = "pws-0123456789abcdef", "st_84834b6d03b3"
 DAY = "2026-12-20"
+
+
+def private_words(*words):
+    return publish.Privacy(keeper.canonical({"schema": publish.WORDS_SCHEMA, "words": list(words)}))
+
+
+PRIVACY = private_words("bigtower", "q7")  # made-up machine names
 START = datetime.datetime(2026, 12, 19, 12, 0, 0, tzinfo=datetime.timezone.utc)
 TIP = 3400
 
@@ -271,7 +278,7 @@ class KeeperTest(unittest.TestCase):
         stray = b"in the store but not in the index"
         self.store.write(av.raw_cid_v1(stray), stray)
         out = os.path.join(self.store.folder, "..", "public")
-        newest = publish.publish(self.index, self.store, out)
+        newest = publish.publish(self.index, self.store, out, PRIVACY)
         files = set(os.listdir(os.path.join(out, "ipfs")))
         named = set(keeper.walk(self.index, self.store.read))
         self.assertEqual(files, named | {*newest["holdings"]["parts"], "newest.json"})
@@ -282,7 +289,7 @@ class KeeperTest(unittest.TestCase):
         with open(os.path.join(out, "ipfs", newest["holdings"]["parts"][0]), "rb") as handle:
             self.assertEqual(handle.read(), keeper.build_holdings(self.index, self.store))
         with self.assertRaisesRegex(ValueError, "not empty"):
-            publish.publish(self.index, self.store, out)
+            publish.publish(self.index, self.store, out, PRIVACY)
 
     def big_archive(self):
         """7,000 tiny objects: enough for a holdings file above the 1 MiB limit of one object."""
@@ -314,7 +321,7 @@ class KeeperTest(unittest.TestCase):
         original = keeper.write_file
         keeper.write_file = lambda path, data, public=True: written.__setitem__(os.path.basename(path), data)
         try:
-            newest = publish.publish(index, Memory(), os.path.join(self.store.folder, "..", "public"))
+            newest = publish.publish(index, Memory(), os.path.join(self.store.folder, "..", "public"), PRIVACY)
         finally:
             keeper.write_file = original
         parts = newest["holdings"]["parts"]
@@ -357,13 +364,50 @@ class KeeperTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, reason):
                 get(change)
 
+    def test_nothing_is_published_when_a_private_word_appears(self):
+        signed = {"receipt": {"server_id": "node-bigtower"}, "signature": "00"}
+        hidden = {
+            "file name in a manifest": {"bigtower-epoch-1.json": b"x"},
+            "short name in a manifest": {"q7-epoch-1.json": b"x"},
+            "signed content": {"a.json": json.dumps(signed).encode()},
+            "other letter case": {"a.txt": b"from BigTower2"},
+            "JSON escapes": {"a.json": b'{"id":"\\u0062igtower"}'},
+            "JSON key": {"a.json": b'{"\\u0062igtower":1}'},
+            "hex": {"a.json": json.dumps({"claim_hex": (b"\x07\x00node-bigtower\x01").hex()}).encode()},
+            "list of numbers": {"a.json": json.dumps({"raw": list(b"node-bigtower")}).encode()},
+            "home address": {"a.txt": b"addr /ip4/192.168.7.7/tcp/1"},
+            "shared address": {"a.txt": b"http://100.90.1.2:80"},
+            "folder path": {"a.txt": b"/home/someone/x"}}
+        for name, files in hidden.items():
+            with self.subTest(name):
+                site, out = FakeSite(), os.path.join(self.store.folder, "..", "refused")
+                index = av.raw_cid_v1(manifest_for(site, {"m.json": manifest_for(site, files)}))
+                for cid, data in site.objects.items():
+                    self.store.write(cid, data)
+                with self.assertRaisesRegex(ValueError, "nothing was published") as caught:
+                    publish.publish(index, self.store, out, PRIVACY)
+                self.assertNotRegex(str(caught.exception).lower(), "bigtower|q7|someone|192|100")
+                self.assertFalse(os.path.exists(out))
+
+    def test_privacy_check_accepts_ordinary_objects(self):
+        for data in (b'{"id":"node-1","note":"aq7b 1.10.0.0.1 110.1.2.3 172.15.0.1"}', bytes(range(256)),
+                     json.dumps({"hex": b" q7 ".hex()}).encode()):  # two bytes turn up in binary by chance
+            PRIVACY.check("cid", data)
+
+    def test_word_list_is_required_and_strict(self):
+        for bad in ({"words": []}, {"words": ["x"]}, {"words": [" ab"]}, {"words": [1]}, {"words": "bigtower"}, {}):
+            with self.assertRaises(ValueError):
+                publish.Privacy(keeper.canonical({"schema": publish.WORDS_SCHEMA, **bad}))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            publish.main(["--index", self.index, "store", "out"])
+
     def test_damaged_store_is_not_published(self):
         self.fill()
         with open(os.path.join(self.store.folder, av.raw_cid_v1(b"beta")), "wb") as handle:
             handle.write(b"betX")
         out = os.path.join(self.store.folder, "..", "public")
         with self.assertRaisesRegex(ValueError, "damaged"):
-            publish.publish(self.index, self.store, out)
+            publish.publish(self.index, self.store, out, PRIVACY)
         self.assertFalse(os.path.exists(out))
 
     def test_newest_epoch_waits_for_confirmations(self):
