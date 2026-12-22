@@ -274,14 +274,88 @@ class KeeperTest(unittest.TestCase):
         newest = publish.publish(self.index, self.store, out)
         files = set(os.listdir(os.path.join(out, "ipfs")))
         named = set(keeper.walk(self.index, self.store.read))
-        self.assertEqual(files, named | {newest["holdings"], "newest.json"})
+        self.assertEqual(files, named | {*newest["holdings"]["parts"], "newest.json"})
+        self.assertEqual(len(newest["holdings"]["parts"]), 1)
         self.assertEqual((newest["index"], newest["objects"]), (self.index, 6))
         for name in files - {"newest.json"}:
             self.assertTrue(av.verify(name, av.read_object(os.path.join(out, "ipfs", name))))
-        with open(os.path.join(out, "ipfs", newest["holdings"]), "rb") as handle:
+        with open(os.path.join(out, "ipfs", newest["holdings"]["parts"][0]), "rb") as handle:
             self.assertEqual(handle.read(), keeper.build_holdings(self.index, self.store))
         with self.assertRaisesRegex(ValueError, "not empty"):
             publish.publish(self.index, self.store, out)
+
+    def big_archive(self):
+        """7,000 tiny objects: enough for a holdings file above the 1 MiB limit of one object."""
+        objects = {}
+
+        def manifest(files):
+            entries = [{"name": name, "cid": av.raw_cid_v1(body), "sha256": hashlib.sha256(body).hexdigest(),
+                        "bytes": len(body)} for name, body in sorted(files.items())]
+            objects.update({av.raw_cid_v1(body): body for body in files.values()})
+            data = keeper.canonical({"schema": av.MANIFEST_SCHEMA, "entries": entries})
+            objects[av.raw_cid_v1(data)] = data
+            return data
+
+        halves = {f"half-{half}.json": manifest({f"{i}.json": b"%d" % i for i in range(half * 3500, (half + 1) * 3500)})
+                  for half in range(2)}
+        index = av.raw_cid_v1(manifest(halves))
+        return index, objects
+
+    def test_holdings_past_one_object_are_split_and_join_again(self):
+        index, objects = self.big_archive()
+
+        class Memory:
+            def read(self, cid):
+                return objects[cid]
+
+        whole = keeper.build_holdings(index, Memory())
+        self.assertGreater(len(whole), av.MAX_BLOCK)
+        written = {}
+        original = keeper.write_file
+        keeper.write_file = lambda path, data, public=True: written.__setitem__(os.path.basename(path), data)
+        try:
+            newest = publish.publish(index, Memory(), os.path.join(self.store.folder, "..", "public"))
+        finally:
+            keeper.write_file = original
+        parts = newest["holdings"]["parts"]
+        self.assertEqual(len(parts), 2)
+        self.assertLessEqual(max(map(len, written.values())), av.MAX_BLOCK)
+        self.assertEqual(set(written), set(objects) | set(parts) | {"newest.json"})
+
+        def get(change=None, wanted=index):
+            files = dict(written)
+            if change:
+                change(files)
+            return keeper.get_holdings("http://fake", wanted, 1e9, lambda url, _limit: files[url.rsplit("/", 1)[1]])
+
+        self.assertEqual(get(), whole)
+        keeper.check(api_for(self.site), 2, "me", get(),
+                     keeper.prove(api_for(self.site), 2, "me", whole, Memory()))
+
+        def edit(**changes):
+            def change(files):
+                value = json.loads(files["newest.json"])
+                value.update({k: v for k, v in changes.items() if k in value})
+                value["holdings"].update({k: v for k, v in changes.items() if k in value["holdings"]})
+                files["newest.json"] = keeper.canonical(value)
+            return change
+
+        other = av.raw_cid_v1(b"other")
+        relabelled = keeper.canonical({**json.loads(whole), "index": other})
+        cut = [relabelled[:av.MAX_BLOCK], relabelled[av.MAX_BLOCK:]]
+
+        def foreign(files):
+            files.update({av.raw_cid_v1(piece): piece for piece in cut})
+            edit(parts=[av.raw_cid_v1(piece) for piece in cut], sha256=hashlib.sha256(relabelled).hexdigest())(files)
+
+        for change, reason in ((lambda f: f.update({parts[1]: f[parts[1]][:-1] + b"x"}), "do not match that address"),
+                               (edit(parts=parts[::-1]), "do not join"), (edit(parts=parts[:1]), "impossible"),
+                               (edit(bytes=len(whole) - 1), "do not join"), (edit(bytes=2 ** 40), "impossible"),
+                               (edit(bytes=65 * av.MAX_BLOCK, parts=parts[:1] * 65), "impossible"),
+                               (edit(index=other), "another index"), (foreign, "belongs to another index"),
+                               (edit(schema="x"), "no usable newest.json")):
+            with self.assertRaisesRegex(ValueError, reason):
+                get(change)
 
     def test_damaged_store_is_not_published(self):
         self.fill()

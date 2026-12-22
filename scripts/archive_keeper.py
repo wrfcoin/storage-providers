@@ -3,6 +3,7 @@
 
   archive_keeper.py mirror --from URL --index CID STORE     download everything the index names
   archive_keeper.py holdings --index CID STORE OUT          list what a full copy holds (same for everyone)
+  archive_keeper.py get-holdings --from URL --index CID OUT download that list instead of building it
   archive_keeper.py prove --api URL --keeper NAME --holdings FILE STORE OUT [--epoch N]
   archive_keeper.py check --api URL --keeper NAME --holdings FILE --epoch N PROOF
 
@@ -54,6 +55,7 @@ MAX_OBJECTS = 200_000
 HOLDINGS_MAX = 64 * 1024 * 1024
 HOLDINGS_SCHEMA = "wrfcoin-archive-holdings/v1"
 PROOF_SCHEMA = "wrfcoin-archive-proof/v1"
+NEWEST_SCHEMA = "wrfcoin-archive-newest/v1"
 LIMITS = """This does NOT show:
  - a separate copy, or that the bytes were stored by the keeper: fetching them on demand passes too
  - who made the proof: it is not signed"""
@@ -262,6 +264,35 @@ def read_holdings(data: bytes) -> dict:
     return value
 
 
+def get_holdings(source: str, index: str, per_minute: float, fetcher=None) -> bytes:
+    """Join the published parts. The list is the site's word for what a full copy holds: a mirror can rebuild it."""
+    fetcher, throttle, base = fetcher or chain.fetch, chain.Throttle(per_minute), f"{source.rstrip('/')}/ipfs/"
+    throttle.wait()
+    newest = json.loads(fetcher(base + "newest.json", 64 * 1024))
+    if not isinstance(newest, dict) or newest.get("schema") != NEWEST_SCHEMA:
+        raise ValueError("the site has no usable newest.json")
+    if newest["index"] != check_cid(index):
+        raise ValueError(f"the site now offers another index: {check_cid(newest['index'])}")
+    listed = newest["holdings"]
+    size, parts = listed["bytes"], listed["parts"]
+    if type(size) is not int or not 0 < size <= HOLDINGS_MAX or not isinstance(parts, list) \
+            or len(parts) != (size + av.MAX_BLOCK - 1) // av.MAX_BLOCK:
+        raise ValueError("newest.json describes an impossible holdings file")
+    pieces = []
+    for cid in parts:
+        throttle.wait()
+        piece = fetcher(base + check_cid(cid), av.MAX_BLOCK)
+        if not av.verify(cid, piece):
+            raise ValueError(f"the bytes received for {cid} do not match that address")
+        pieces.append(piece)
+    data = b"".join(pieces)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != listed["sha256"]:
+        raise ValueError("the parts do not join into the holdings file that was announced")
+    if read_holdings(data)["index"] != index:
+        raise ValueError("the holdings file belongs to another index")
+    return data
+
+
 def check_keeper(keeper) -> str:
     if not isinstance(keeper, str) or not KEEPER_RE.fullmatch(keeper):
         raise ValueError("a keeper name is 1 to 64 letters, digits or . _ : -")
@@ -345,6 +376,11 @@ def parse(argv):
     two.add_argument("--index", required=True)
     two.add_argument("store")
     two.add_argument("out")
+    three = commands.add_parser("get-holdings")
+    three.add_argument("--from", dest="source", required=True)
+    three.add_argument("--index", required=True)
+    three.add_argument("--per-minute", type=float, default=25)
+    three.add_argument("out")
     for name in ("prove", "check"):
         sub = commands.add_parser(name)
         source = sub.add_mutually_exclusive_group(required=True)
@@ -368,8 +404,9 @@ def main(argv) -> int:
         if args.command == "mirror":
             total, new = mirror(args.source, args.index, Store(args.store), args.per_minute)
             print(f"OK {total} objects held and checked, {new} downloaded")
-        elif args.command == "holdings":
-            data = build_holdings(args.index, Store(args.store))
+        elif args.command in ("holdings", "get-holdings"):
+            data = build_holdings(args.index, Store(args.store)) if args.command == "holdings" \
+                else get_holdings(args.source, args.index, args.per_minute)
             write_file(args.out, data)
             print(f"OK holdings sha256 {hashlib.sha256(data).hexdigest()}")
         else:
