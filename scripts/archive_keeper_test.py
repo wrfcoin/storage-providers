@@ -20,6 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import archive_chain as chain  # noqa: E402
 import archive_keeper as keeper  # noqa: E402
+import archive_publish as publish  # noqa: E402
 import archive_station_day as station_day  # noqa: E402
 import archive_station_job as job  # noqa: E402
 import archive_verify as av  # noqa: E402
@@ -264,6 +265,32 @@ class KeeperTest(unittest.TestCase):
         self.assertNotRegex(claim.lower(), r"stor|hold|held|keeps|kept|has a copy")
         for words in ("separate copy", "fetching them on demand passes too", "not signed"):
             self.assertIn(words, limits)
+
+    def test_published_folder_has_exactly_the_named_objects(self):
+        self.fill()
+        stray = b"in the store but not in the index"
+        self.store.write(av.raw_cid_v1(stray), stray)
+        out = os.path.join(self.store.folder, "..", "public")
+        newest = publish.publish(self.index, self.store, out)
+        files = set(os.listdir(os.path.join(out, "ipfs")))
+        named = set(keeper.walk(self.index, self.store.read))
+        self.assertEqual(files, named | {newest["holdings"], "newest.json"})
+        self.assertEqual((newest["index"], newest["objects"]), (self.index, 6))
+        for name in files - {"newest.json"}:
+            self.assertTrue(av.verify(name, av.read_object(os.path.join(out, "ipfs", name))))
+        with open(os.path.join(out, "ipfs", newest["holdings"]), "rb") as handle:
+            self.assertEqual(handle.read(), keeper.build_holdings(self.index, self.store))
+        with self.assertRaisesRegex(ValueError, "not empty"):
+            publish.publish(self.index, self.store, out)
+
+    def test_damaged_store_is_not_published(self):
+        self.fill()
+        with open(os.path.join(self.store.folder, av.raw_cid_v1(b"beta")), "wb") as handle:
+            handle.write(b"betX")
+        out = os.path.join(self.store.folder, "..", "public")
+        with self.assertRaisesRegex(ValueError, "damaged"):
+            publish.publish(self.index, self.store, out)
+        self.assertFalse(os.path.exists(out))
 
     def test_newest_epoch_waits_for_confirmations(self):
         ready = 2 * keeper.EPOCH_BLOCKS + keeper.SEED_SPAN - 1 + keeper.CONFIRMATIONS

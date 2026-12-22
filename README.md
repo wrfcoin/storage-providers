@@ -109,6 +109,7 @@ commit, command, exit status and test count when reporting validation results.
 | `scripts/archive_station_day.py` | Builds one station's readings for one UTC day into a local file, or checks such a file by reading the same blocks again. No position or owner is in it. |
 | `scripts/archive_station_job.py` | Prepares station days for an archive. It takes a private list of stations whose owners agreed and refuses any other. The default list is empty. |
 | `scripts/archive_keeper.py` | Downloads an archive and checks every file, makes a proof that you can produce it, and checks someone else's proof. |
+| `scripts/archive_publish.py` | Lays out a full copy as plain files for a read-only web server: exactly the files the index names, plus `newest.json`. |
 
 **An archived copy is permanent and cannot be recalled.** That is why archiving station days is opt-in per station
 owner. The archive job accepts only station ids in the form the apps create today; an older station needs a new id
