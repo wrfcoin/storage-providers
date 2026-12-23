@@ -189,15 +189,20 @@ def encode(api, station: str, day: str, first: int, last: int) -> bytes:
     return data
 
 
-def build(api, station: str, day: str) -> bytes:
-    if not STATION_RE.fullmatch(station):
-        raise ValueError("a station alias looks like st_ and 12 hex digits")
+def window(api, day: str) -> tuple:
+    """The first and last block of a finished day."""
     start, end = day_edges(day)
     tip = api.tip()
     stop = first_block_from(api, end, tip)
     if tip - stop < keeper.CONFIRMATIONS:
         raise ValueError("that day is too recent; its last blocks could still be replaced")
-    return encode(api, station, day, first_block_from(api, start, stop), stop - 1)
+    return first_block_from(api, start, stop), stop - 1
+
+
+def build(api, station: str, day: str) -> bytes:
+    if not STATION_RE.fullmatch(station):
+        raise ValueError("a station alias looks like st_ and 12 hex digits")
+    return encode(api, station, day, *window(api, day))
 
 
 def check(api, data: bytes) -> dict:
