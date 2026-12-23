@@ -1,7 +1,8 @@
 use axum::{
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{rejection::JsonRejection, Path, Query, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
     Json,
 };
 use base64::Engine;
@@ -19,8 +20,27 @@ use wrfcoin_storage_common::{
 use crate::error::ApiError;
 use crate::state::{AppState, ProviderPosture};
 
-/// Maximum upload size: 256 MiB
-const MAX_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
+/// Room in a store request for everything but the content: field names, content type and tags.
+const REQUEST_OVERHEAD_BYTES: usize = 64 * 1024;
+
+/// The largest `POST /api/store` body that can carry `max_upload` bytes of content. The content
+/// travels as base64, four characters for every three bytes.
+pub fn max_store_request_bytes(max_upload: usize) -> usize {
+    max_upload
+        .div_ceil(3)
+        .saturating_mul(4)
+        .saturating_add(REQUEST_OVERHEAD_BYTES)
+}
+
+fn too_large(max_upload: usize) -> Response {
+    let status = StatusCode::PAYLOAD_TOO_LARGE;
+    let body = json!({
+        "error": format!("the upload is too large: this node takes at most {max_upload} bytes of content per upload"),
+        "status": status.as_u16(),
+        "max_upload_bytes": max_upload,
+    });
+    (status, Json(body)).into_response()
+}
 
 #[derive(Deserialize)]
 pub struct StoreRequest {
@@ -171,28 +191,47 @@ pub async fn stats(
 ///   "tags": {"key": "value"}
 /// }
 /// ```
+///
+/// More than `max_upload` bytes of content is refused with 413, which names the limit.
 pub async fn store(
+    max_upload: usize,
     State(app_state): State<Arc<AppState>>,
     Query(query): Query<RetrieveQuery>,
-    Json(req): Json<StoreRequest>,
-) -> Result<(StatusCode, Json<StoreResponse>), ApiError> {
-    // Decode base64 data
-    let engine = base64::engine::general_purpose::STANDARD;
-    let data = engine.decode(&req.data).map_err(|e| {
-        ApiError(wrfcoin_storage_common::error::StorageError::InvalidData(
-            format!("Invalid base64 encoding: {e}"),
-        ))
-    })?;
-
-    // Enforce maximum upload size
-    if (data.len() as u64) > MAX_UPLOAD_BYTES {
-        return Err(ApiError(
-            wrfcoin_storage_common::error::StorageError::InvalidData(format!(
-                "Upload exceeds maximum size of {MAX_UPLOAD_BYTES} bytes"
-            )),
-        ));
+    body: Result<Json<StoreRequest>, JsonRejection>,
+) -> Response {
+    let mut req = match body {
+        Ok(Json(req)) => req,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return too_large(max_upload)
+        }
+        Err(rejection) => return rejection.into_response(),
+    };
+    // Taken out of the request, so the encoded copy is freed before the content is stored.
+    let encoded = std::mem::take(&mut req.data);
+    let data = match base64::engine::general_purpose::STANDARD.decode(&encoded) {
+        Ok(data) => data,
+        Err(e) => {
+            return ApiError(wrfcoin_storage_common::error::StorageError::InvalidData(
+                format!("Invalid base64 encoding: {e}"),
+            ))
+            .into_response()
+        }
+    };
+    drop(encoded);
+    if data.len() > max_upload {
+        return too_large(max_upload);
     }
+    store_content(&app_state, &query, req, data)
+        .await
+        .into_response()
+}
 
+async fn store_content(
+    app_state: &AppState,
+    query: &RetrieveQuery,
+    req: StoreRequest,
+    data: Vec<u8>,
+) -> Result<(StatusCode, Json<StoreResponse>), ApiError> {
     // Determine which provider to use
     let provider_name = query
         .provider

@@ -66,7 +66,7 @@ impl Node {
             providers.insert(name.into(), Box::new(Fake(name)));
         }
         let state = AppState::from_providers(false, providers, "ipfs".into()).unwrap();
-        let app = crate::build_router(Arc::new(state), Arc::new(prometheus::Registry::new()));
+        let app = crate::build_router(Arc::new(state), Arc::new(prometheus::Registry::new()), 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
