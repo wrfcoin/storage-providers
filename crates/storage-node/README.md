@@ -23,6 +23,23 @@ The daemon reads environment variables to determine which storage providers to i
 - `IPFS_API_TOKEN`: Bearer token for IPFS API (optional)
 - `RUST_LOG`: Log level (default: `wrfcoin_storage_daemon=debug`)
 
+### Upload limit
+
+`max_upload_bytes` in the config file (the TOML file named by `STORAGE_NODE_CONFIG`) is the largest
+content one `POST /api/store` may carry, counted in bytes after base64 decoding. Default: `8388608`
+(8 MiB).
+
+```toml
+max_upload_bytes = 16777216
+```
+
+- Base64 makes the request about a third larger than the content. The node allows for that, plus 64 KiB
+  for the other fields and tags, so you set only the content size.
+- An upload is held in memory while it is stored, about five times its size at worst, and several can
+  arrive at once. Raise the limit only if the machine has that memory to spare. A proxy in front of the
+  node may have a lower limit of its own.
+- Larger uploads are refused with `413`; the answer names the limit in `error` and `max_upload_bytes`.
+
 ### Provider-Specific Config
 
 Configuration is read from environment variables or defaults to sensible values:
@@ -189,6 +206,7 @@ The API returns standard HTTP status codes:
 - `403 Forbidden` - Permission denied
 - `404 Not Found` - Content not found
 - `402 Payment Required` - Cost exceeded
+- `413 Payload Too Large` - Upload over the node's `max_upload_bytes`
 - `503 Service Unavailable` - Provider unavailable
 - `504 Gateway Timeout` - Operation timeout
 

@@ -5,6 +5,7 @@ mod handlers;
 mod state;
 
 use axum::{
+    extract::DefaultBodyLimit,
     routing::{delete, get, post},
     Router,
 };
@@ -31,6 +32,9 @@ pub struct StorageNodeConfig {
     /// Cache TTL in seconds
     #[serde(default = "default_cache_ttl")]
     pub cache_ttl_secs: u64,
+    /// Largest content accepted by one `POST /api/store`, in bytes after base64 decoding
+    #[serde(default = "default_max_upload_bytes")]
+    pub max_upload_bytes: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -52,6 +56,12 @@ fn default_cache_ttl() -> u64 {
     3600
 }
 
+/// 8 MiB. An upload is held in memory several times over (request body, base64 text, content, and the
+/// copy sent to the provider), about five times its size at worst, and uploads can arrive together.
+fn default_max_upload_bytes() -> usize {
+    8 * 1024 * 1024
+}
+
 impl Default for StorageNodeConfig {
     fn default() -> Self {
         Self {
@@ -59,6 +69,7 @@ impl Default for StorageNodeConfig {
             storage_tier: default_storage_tier(),
             provider_endpoints: ProviderEndpoints::default(),
             cache_ttl_secs: default_cache_ttl(),
+            max_upload_bytes: default_max_upload_bytes(),
         }
     }
 }
@@ -79,7 +90,11 @@ impl StorageNodeConfig {
 }
 
 /// Every REST endpoint of the node.
-fn build_router(app_state: Arc<state::AppState>, registry: Arc<Registry>) -> Router {
+fn build_router(
+    app_state: Arc<state::AppState>,
+    registry: Arc<Registry>,
+    max_upload: usize,
+) -> Router {
     Router::new()
         .route("/health", get(handlers::health_check))
         .route("/stats", get(handlers::stats))
@@ -95,7 +110,12 @@ fn build_router(app_state: Arc<state::AppState>, registry: Arc<Registry>) -> Rou
                 }
             }),
         )
-        .route("/api/store", post(handlers::store))
+        .route(
+            "/api/store",
+            post(move |state, query, body| handlers::store(max_upload, state, query, body)).layer(
+                DefaultBodyLimit::max(handlers::max_store_request_bytes(max_upload)),
+            ),
+        )
         .route("/api/retrieve/:id", get(handlers::retrieve))
         .route("/api/delete/:id", delete(handlers::delete))
         .route("/api/exists/:id", get(handlers::exists))
@@ -123,6 +143,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Load configuration
     let config = StorageNodeConfig::load()?;
+    if config.max_upload_bytes == 0 {
+        return Err("max_upload_bytes must be greater than zero".into());
+    }
     tracing::info!(
         "Storage node starting with config: tier={}, addr={}",
         config.storage_tier,
@@ -139,7 +162,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app_state =
         Arc::new(state::AppState::new(config.provider_endpoints.ipfs.as_deref()).await?);
 
-    let app = build_router(app_state, registry);
+    let app = build_router(app_state, registry, config.max_upload_bytes);
 
     // Parse bind address
     let addr: SocketAddr = config.bind_addr.parse()?;

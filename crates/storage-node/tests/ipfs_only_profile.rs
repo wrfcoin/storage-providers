@@ -5,6 +5,7 @@ use axum::{
     routing::post,
     Json, Router,
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{
     path::PathBuf,
@@ -30,6 +31,10 @@ impl Drop for Daemon {
 }
 impl Daemon {
     fn spawn(kubo: &str, envs: &[(&str, &str)]) -> Self {
+        Self::spawn_with(kubo, envs, "")
+    }
+    /// `settings`: more lines for the top of the config file.
+    fn spawn_with(kubo: &str, envs: &[(&str, &str)], settings: &str) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
@@ -40,7 +45,9 @@ impl Daemon {
         ));
         std::fs::write(
             &config,
-            format!("bind_addr = \"{addr}\"\n[provider_endpoints]\nipfs = \"{kubo}\"\n"),
+            format!(
+                "bind_addr = \"{addr}\"\n{settings}\n[provider_endpoints]\nipfs = \"{kubo}\"\n"
+            ),
         )
         .unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_storage-node"))
@@ -153,6 +160,7 @@ async fn kubo() -> Kubo {
                 }
             }),
         )
+        .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(calls.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -372,4 +380,81 @@ async fn remote_pinning_forced_off_in_testnet_profile() {
     assert_eq!(store(&d).await.status(), 201);
     assert_eq!(k.calls.add.load(Ordering::SeqCst), 1);
     assert_eq!(k.calls.auth.load(Ordering::SeqCst), 0);
+}
+
+/// Stores `size` bytes of content; the tag is there because a request is more than its content.
+async fn upload(d: &Daemon, size: usize) -> (u16, Value) {
+    let content: Vec<u8> = b"data".iter().copied().cycle().take(size).collect();
+    let r = reqwest::Client::new()
+        .post(format!("{}/api/store", d.url))
+        .json(&json!({"data": STANDARD.encode(content), "content_type": "text/plain", "tags": {"note": "x".repeat(1000)}}))
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap())
+}
+
+fn assert_names_limit((status, body): (u16, Value), limit: usize) {
+    assert_eq!(status, 413, "{body}");
+    assert_eq!(body["status"], 413);
+    assert_eq!(body["max_upload_bytes"], limit);
+    let text = body["error"].as_str().unwrap();
+    assert!(text.contains(&format!("at most {limit} bytes")), "{text}");
+}
+
+#[tokio::test]
+async fn the_default_upload_limit_is_8_mib_of_content() {
+    let k = kubo().await;
+    let mut d = Daemon::spawn(&k.url, &[]);
+    d.ready().await;
+    let limit = 8 * 1024 * 1024;
+    let (status, body) = upload(&d, limit).await;
+    assert_eq!((status, &body["size"]), (201, &json!(limit)), "{body}");
+    assert_names_limit(upload(&d, limit + 1).await, limit);
+    assert_eq!(k.calls.add.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn the_upload_limit_is_one_setting_and_counts_content_not_base64() {
+    let k = kubo().await;
+    // Every remainder of the base64 group size.
+    for limit in [2998, 2999, 3000] {
+        let mut d = Daemon::spawn_with(&k.url, &[], &format!("max_upload_bytes = {limit}"));
+        d.ready().await;
+        let (status, body) = upload(&d, limit).await;
+        assert_eq!((status, &body["size"]), (201, &json!(limit)), "{body}");
+        assert_names_limit(upload(&d, limit + 1).await, limit);
+        // So large that the request itself is cut off: the same answer.
+        assert_names_limit(upload(&d, limit + 200_000).await, limit);
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_store_request_is_still_a_client_error_and_a_zero_limit_does_not_start() {
+    let k = kubo().await;
+    let mut d = Daemon::spawn(&k.url, &[]);
+    d.ready().await;
+    for (body, status) in [
+        ("{", 400),
+        ("{}", 422),
+        (r#"{"data":"*","content_type":"x"}"#, 400),
+    ] {
+        let r = reqwest::Client::new()
+            .post(format!("{}/api/store", d.url))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status, "{body}");
+    }
+    let mut d = Daemon::spawn_with(&k.url, &[], "max_upload_bytes = 0");
+    for _ in 0..200 {
+        if let Some(status) = d.child.try_wait().unwrap() {
+            assert!(!status.success());
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the node started with no room for any upload");
 }
