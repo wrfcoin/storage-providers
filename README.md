@@ -108,6 +108,7 @@ commit, command, exit status and test count when reporting validation results.
 | --- | --- |
 | `scripts/archive_station_day.py` | Builds one station's readings for one UTC day into a local file, or checks such a file by reading the same blocks again. No position or owner is in it. |
 | `scripts/archive_station_job.py` | Prepares station days for an archive. It takes a private list of stations whose owners agreed and refuses any other. The default list is empty. |
+| `scripts/archive_daily.py` | The daily run on the backend's own host: makes, checks and publishes every finished day of the last 7 that is missing. Until it is told to publish, it only rehearses and archives nothing. |
 | `scripts/archive_index.py` | Adds one prepared day to the public station-day archive. A day in the archive never changes. |
 | `scripts/archive_keeper.py` | Downloads an archive and checks every file, makes a proof that you can produce it, and checks someone else's proof. |
 | `scripts/archive_publish.py` | Lays out a full copy as plain files for a read-only web server: exactly the files the index names, plus `newest.json`. A holdings file above 1 MiB is published in parts. It refuses to publish if any file holds a word from your private list, such as a machine name. |

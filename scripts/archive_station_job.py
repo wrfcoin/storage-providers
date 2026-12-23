@@ -77,24 +77,35 @@ def approved_stations(data: bytes) -> list:
     return sorted(aliases)
 
 
+def build_day(api, approved: list, day: str) -> tuple:
+    """({alias: file bytes}, stations without readings). Writes nothing."""
+    built, silent = {}, 0
+    for name in approved:
+        try:
+            built[name] = station_day.build(api, name, day)
+        except station_day.NoReadings:
+            silent += 1
+    return built, silent
+
+
+def write_day(built: dict, day: str, folder: str) -> None:
+    """The files and their manifest, in a new or empty folder."""
+    os.makedirs(folder, exist_ok=True)
+    if os.listdir(folder):
+        raise ValueError("the output folder is not empty")
+    paths = [os.path.join(folder, f"{name}-{day}.json") for name in built]
+    for path, data in zip(paths, built.values()):
+        keeper.write_file(path, data, public=False)
+    keeper.write_file(os.path.join(folder, "manifest.json"), av.build_manifest(paths), public=False)
+
+
 def prepare(api, approved: list, day: str, folder: str, station=None) -> tuple:
     """(files written, stations without readings). Every file is built before the first one is written."""
     if station is not None and station not in approved:
         raise ValueError("this station's owner has not approved a permanent archive")
-    built, silent = {}, 0
-    for name in approved if station is None else [station]:
-        try:
-            built[f"{name}-{day}.json"] = station_day.build(api, name, day)
-        except station_day.NoReadings:
-            silent += 1
+    built, silent = build_day(api, approved if station is None else [station], day)
     if built:
-        os.makedirs(folder, exist_ok=True)
-        if os.listdir(folder):
-            raise ValueError("the output folder is not empty")
-        for name, data in built.items():
-            keeper.write_file(os.path.join(folder, name), data, public=False)
-        manifest = av.build_manifest([os.path.join(folder, name) for name in built])
-        keeper.write_file(os.path.join(folder, "manifest.json"), manifest, public=False)
+        write_day(built, day, folder)
     return len(built), silent
 
 
