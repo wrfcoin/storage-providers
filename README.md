@@ -110,6 +110,7 @@ commit, command, exit status and test count when reporting validation results.
 | `scripts/archive_station_job.py` | Prepares station days in the older format, one file for each station, as the trials used. It takes a private list of stations whose owners agreed and refuses any other. The default list is empty. |
 | `scripts/archive_days.py` | The archive's format: one day of many stations in files of at most 1 MiB. Shows one station's readings, or checks them against the chain. |
 | `scripts/archive_readme.txt` | The text that goes into the archive and explains it to somebody who has only the files. |
+| `scripts/archive_mirror.py` | Our own second copy on another machine. Never deletes, and stops when an archived day is missing or changed on the server, until a person allows exactly that day. |
 | `scripts/archive_remove.py` | Takes one station's days off this server and keeps its neighbours. Copies held by others stay. |
 | `scripts/archive_daily.py` | The daily run on the backend's own host: makes, checks and publishes every finished day of the last 7 that is missing. Until it is told to publish, it only rehearses and archives nothing. |
 | `scripts/archive_index.py` | Adds one prepared day in the older format to the public station-day archive; the daily run adds days through it too. A day in the archive never changes. |
