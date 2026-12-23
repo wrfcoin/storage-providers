@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod analytics_tests;
 mod error;
 mod handlers;
 mod state;
@@ -76,6 +78,38 @@ impl StorageNodeConfig {
     }
 }
 
+/// Every REST endpoint of the node.
+fn build_router(app_state: Arc<state::AppState>, registry: Arc<Registry>) -> Router {
+    Router::new()
+        .route("/health", get(handlers::health_check))
+        .route("/stats", get(handlers::stats))
+        .route(
+            "/metrics",
+            get(move || {
+                let reg = registry.clone();
+                async move {
+                    use prometheus::TextEncoder;
+                    TextEncoder::new()
+                        .encode_to_string(&reg.gather())
+                        .unwrap_or_default()
+                }
+            }),
+        )
+        .route("/api/store", post(handlers::store))
+        .route("/api/retrieve/:id", get(handlers::retrieve))
+        .route("/api/delete/:id", delete(handlers::delete))
+        .route("/api/exists/:id", get(handlers::exists))
+        // Cost estimator endpoints
+        .route("/api/cost/estimate", get(handlers::cost_estimate))
+        .route("/api/cost/cheapest", get(handlers::cost_cheapest))
+        // Storage analytics endpoints
+        .route("/api/analytics/snapshot", get(handlers::analytics_snapshot))
+        .route("/api/analytics/history", get(handlers::analytics_history))
+        .with_state(app_state)
+        .layer(TraceLayer::new_for_http())
+        .layer(CorsLayer::permissive())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize tracing
@@ -105,38 +139,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app_state =
         Arc::new(state::AppState::new(config.provider_endpoints.ipfs.as_deref()).await?);
 
-    // Clone registry for metrics endpoint
-    let registry_clone = registry.clone();
-
-    // Build router with REST endpoints
-    let app = Router::new()
-        .route("/health", get(handlers::health_check))
-        .route("/stats", get(handlers::stats))
-        .route(
-            "/metrics",
-            get(move || {
-                let reg = registry_clone.clone();
-                async move {
-                    use prometheus::TextEncoder;
-                    TextEncoder::new()
-                        .encode_to_string(&reg.gather())
-                        .unwrap_or_default()
-                }
-            }),
-        )
-        .route("/api/store", post(handlers::store))
-        .route("/api/retrieve/:id", get(handlers::retrieve))
-        .route("/api/delete/:id", delete(handlers::delete))
-        .route("/api/exists/:id", get(handlers::exists))
-        // Cost estimator endpoints
-        .route("/api/cost/estimate", get(handlers::cost_estimate))
-        .route("/api/cost/cheapest", get(handlers::cost_cheapest))
-        // Storage analytics endpoints
-        .route("/api/analytics/snapshot", get(handlers::analytics_snapshot))
-        .route("/api/analytics/history", get(handlers::analytics_history))
-        .with_state(app_state)
-        .layer(TraceLayer::new_for_http())
-        .layer(CorsLayer::permissive());
+    let app = build_router(app_state, registry);
 
     // Parse bind address
     let addr: SocketAddr = config.bind_addr.parse()?;

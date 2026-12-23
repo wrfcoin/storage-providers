@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use wrfcoin_data_tiering::{AnalyticsInput, InMemoryMetrics, ProviderInput, StorageSnapshot};
 use wrfcoin_storage_common::{
     hashing::{filecoin_content_id, ipfs_content_id, sha256_digest},
@@ -216,7 +217,9 @@ pub async fn store(
     };
 
     // Store data
-    let content_id = provider.store(&data, &metadata).await?;
+    let result = provider.store(&data, &metadata).await;
+    app_state.record_store(provider_name, result.is_ok().then_some(metadata.size));
+    let content_id = result?;
 
     tracing::info!(
         "Stored {} bytes via {} provider: {}",
@@ -255,10 +258,17 @@ pub async fn retrieve(
     let provider_name = query.provider.as_deref().unwrap_or(&content_id.provider);
     let provider = app_state.get_provider(provider_name)?;
 
-    let data = provider.retrieve(&content_id).await?;
+    let started = Instant::now();
+    let retrieved = provider.retrieve(&content_id).await;
+    let latency = started.elapsed();
 
     // Verify CID matches retrieved data
-    verify_content_id(&content_id, &data)?;
+    let result = match retrieved {
+        Ok(data) => verify_content_id(&content_id, &data).map(|()| data),
+        Err(error) => Err(error.into()),
+    };
+    app_state.record_retrieval(provider_name, result.is_ok(), latency);
+    let data = result?;
 
     tracing::info!(
         "Retrieved {} bytes for content ID: {}",
@@ -551,7 +561,8 @@ pub async fn analytics_snapshot(
                 healthy: health_map.get(name.as_str()).copied().unwrap_or(false),
                 stats: &stats_clones[i],
                 metrics: &metrics_arcs[i],
-                cost_to_date: 0.0,
+                // Nothing measures what a provider charged.
+                cost_to_date: None,
             })
             .collect();
 

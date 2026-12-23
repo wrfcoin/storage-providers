@@ -68,6 +68,16 @@ impl StorageBudget {
         self.current_spend.values().sum()
     }
 
+    /// Total spend, or `None` while no cost was ever recorded.
+    pub fn recorded_total_spend(&self) -> Option<f64> {
+        (!self.current_spend.is_empty()).then(|| self.total_spend())
+    }
+
+    /// Spend for a specific tier, or `None` while no cost was ever recorded for it.
+    pub fn recorded_tier_spend(&self, tier: &DataTier) -> Option<f64> {
+        self.current_spend.get(tier).copied()
+    }
+
     /// Current spend for a specific tier.
     pub fn tier_spend(&self, tier: &DataTier) -> f64 {
         self.current_spend.get(tier).copied().unwrap_or(0.0)

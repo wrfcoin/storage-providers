@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use wrfcoin_arweave::{ArweaveConfig, ArweaveStorageProvider};
 use wrfcoin_data_tiering::{
-    CostEstimator, InMemoryMetrics, IpfsCostModel, StorageAnalytics, StorageBudget, TieringConfig,
+    CostEstimator, InMemoryMetrics, IpfsCostModel, MetricsCollector, StorageAnalytics,
+    StorageBudget, TieringConfig,
 };
 use wrfcoin_filecoin::{FilecoinConfig, FilecoinStorageProvider};
 use wrfcoin_ipfs::{IpfsConfig, IpfsStorageProvider};
@@ -147,6 +149,15 @@ impl AppState {
             )));
         }
 
+        Self::from_providers(testnet, providers, default_provider)
+    }
+
+    /// Build the state around providers that are already constructed.
+    pub(crate) fn from_providers(
+        testnet: bool,
+        providers: HashMap<String, Box<dyn StorageProvider>>,
+        default_provider: String,
+    ) -> Result<Self, StorageError> {
         // Build cost estimator for configured providers.
         let ipfs_is_local = testnet
             || env::var("IPFS_IS_LOCAL")
@@ -160,9 +171,11 @@ impl AppState {
         let mut provider_metrics_map: HashMap<String, Arc<InMemoryMetrics>> = HashMap::new();
         let mut provider_stats_map: HashMap<String, StorageStats> = HashMap::new();
 
-        for name in providers.keys().filter(|name| name.as_str() == "ipfs") {
+        for name in providers.keys() {
             provider_metrics_map.insert(name.clone(), Arc::new(InMemoryMetrics::new()));
             provider_stats_map.insert(name.clone(), StorageStats::default());
+        }
+        if providers.contains_key("ipfs") {
             cost_estimator.add_model(Box::new(IpfsCostModel {
                 is_local: ipfs_is_local,
                 remote_usd_per_gib_per_month: ipfs_remote_rate,
@@ -229,9 +242,29 @@ impl AppState {
         self.providers.keys().map(|k| k.as_str()).collect()
     }
 
-    /// Get in-memory metrics for a named provider, if tracked.
-    #[allow(dead_code)]
-    pub fn get_metrics(&self, name: &str) -> Option<Arc<InMemoryMetrics>> {
-        self.provider_metrics.get(name).cloned()
+    /// Count one finished store: `Some(bytes)` when the provider took it, `None` when it failed.
+    pub fn record_store(&self, provider: &str, stored: Option<u64>) {
+        if let Some(metrics) = self.provider_metrics.get(provider) {
+            metrics.record_archive_attempt(provider, stored.is_some());
+        }
+        if let Some(bytes) = stored {
+            if let Some(stats) = self.provider_stats.lock().unwrap().get_mut(provider) {
+                stats.total_stored += 1;
+                stats.total_bytes += bytes;
+            }
+        }
+    }
+
+    /// Count one finished retrieval. Wrong bytes are a failed retrieval.
+    pub fn record_retrieval(&self, provider: &str, success: bool, latency: Duration) {
+        if let Some(metrics) = self.provider_metrics.get(provider) {
+            let millis = u64::try_from(latency.as_millis()).unwrap_or(u64::MAX);
+            metrics.record_retrieval(provider, success, millis);
+        }
+        if success {
+            if let Some(stats) = self.provider_stats.lock().unwrap().get_mut(provider) {
+                stats.total_retrieved += 1;
+            }
+        }
     }
 }

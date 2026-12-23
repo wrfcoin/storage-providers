@@ -65,10 +65,16 @@ pub struct ProviderSnapshot {
     pub bytes_stored: u64,
     /// Average retrieval latency in milliseconds (0.0 if no retrievals yet).
     pub avg_retrieval_latency_ms: f64,
+    /// Store operations that failed.
+    pub store_failures: u64,
+    /// Successful retrieve operations recorded so far.
+    pub objects_retrieved: u64,
+    /// Retrieve operations that failed.
+    pub retrieval_failures: u64,
     /// Fraction of archive attempts that failed  (0.0–1.0; 0.0 if no attempts).
     pub error_rate: f64,
-    /// Cumulative cost charged against this provider, in USD.
-    pub cost_to_date: f64,
+    /// Cumulative cost charged against this provider, in USD. `None` until it is measured.
+    pub cost_to_date: Option<f64>,
 }
 
 /// Cost, utilization, and budget metrics for a single tier.
@@ -79,8 +85,8 @@ pub struct TierSnapshot {
     /// Bytes currently stored in this tier.
     /// Populated by the caller via [`TierBytes`]; defaults to 0 when not provided.
     pub bytes_stored: u64,
-    /// Cumulative spend against this tier's budget, in USD.
-    pub cost_to_date: f64,
+    /// Cumulative spend against this tier's budget, in USD. `None` until a cost is recorded.
+    pub cost_to_date: Option<f64>,
     /// Remaining budget for this tier in USD (f64::INFINITY when no limit is set).
     pub budget_remaining: f64,
     /// Configured cost per GiB for this tier, in USD.
@@ -106,8 +112,8 @@ pub struct DomainSnapshot {
 /// Aggregated budget summary across all tiers.
 #[derive(Debug, Clone, Serialize)]
 pub struct BudgetSnapshot {
-    /// Total spend across all tiers in USD.
-    pub total_spend: f64,
+    /// Total recorded spend across all tiers in USD. `None` until a cost is recorded.
+    pub total_spend: Option<f64>,
     /// Per-tier breakdown of spend and remaining budget.
     pub per_tier: Vec<TierBudgetEntry>,
 }
@@ -117,8 +123,8 @@ pub struct BudgetSnapshot {
 pub struct TierBudgetEntry {
     /// Tier name.
     pub tier: String,
-    /// Current spend in USD.
-    pub spend: f64,
+    /// Current spend in USD. `None` until a cost is recorded.
+    pub spend: Option<f64>,
     /// Remaining budget in USD (f64::INFINITY when no limit is set).
     pub remaining: f64,
 }
@@ -183,8 +189,8 @@ pub struct ProviderInput<'a> {
     pub stats: &'a StorageStats,
     /// In-process atomic archive/retrieval/integrity counters.
     pub metrics: &'a InMemoryMetrics,
-    /// Cumulative cost charged against this provider in USD.
-    pub cost_to_date: f64,
+    /// Cumulative cost charged against this provider in USD; `None` when it is not measured.
+    pub cost_to_date: Option<f64>,
 }
 
 /// All inputs required to build a [`StorageSnapshot`].
@@ -404,14 +410,17 @@ impl StorageAnalytics {
             "gauge",
             "Cumulative cost to date per provider in USD",
         );
+        // An unknown cost has no sample: 0 would read as "free".
         for p in &snapshot.providers {
-            prom_line(
-                &mut out,
-                "wrfcoin_storage_provider_cost_to_date_usd",
-                &[("provider", &p.name)],
-                p.cost_to_date,
-                ts_ms,
-            );
+            if let Some(cost) = p.cost_to_date {
+                prom_line(
+                    &mut out,
+                    "wrfcoin_storage_provider_cost_to_date_usd",
+                    &[("provider", &p.name)],
+                    cost,
+                    ts_ms,
+                );
+            }
         }
 
         // ---- Tier metrics ----
@@ -438,13 +447,15 @@ impl StorageAnalytics {
             "Cumulative spend per tier in USD",
         );
         for t in &snapshot.tiers {
-            prom_line(
-                &mut out,
-                "wrfcoin_storage_tier_cost_to_date_usd",
-                &[("tier", &t.tier)],
-                t.cost_to_date,
-                ts_ms,
-            );
+            if let Some(cost) = t.cost_to_date {
+                prom_line(
+                    &mut out,
+                    "wrfcoin_storage_tier_cost_to_date_usd",
+                    &[("tier", &t.tier)],
+                    cost,
+                    ts_ms,
+                );
+            }
         }
 
         prom_comment(
@@ -522,10 +533,11 @@ impl StorageAnalytics {
             "gauge",
             "Total spend across all tiers in USD",
         );
-        out.push_str(&format!(
-            "wrfcoin_storage_budget_total_spend_usd {} {}\n",
-            snapshot.budget.total_spend, ts_ms
-        ));
+        if let Some(total) = snapshot.budget.total_spend {
+            out.push_str(&format!(
+                "wrfcoin_storage_budget_total_spend_usd {total} {ts_ms}\n"
+            ));
+        }
 
         // ---- SLA metrics ----
         prom_comment(
@@ -692,6 +704,9 @@ impl StorageAnalytics {
                     } else {
                         0.0
                     },
+                    store_failures: failures,
+                    objects_retrieved: p.metrics.retrieval_successes.load(Ordering::Relaxed),
+                    retrieval_failures: p.metrics.retrieval_failures.load(Ordering::Relaxed),
                     error_rate: if attempts > 0 {
                         failures as f64 / attempts as f64
                     } else {
@@ -712,7 +727,7 @@ impl StorageAnalytics {
             .iter()
             .map(|tier| {
                 let config = tiering_config.config_for(tier);
-                let spend = budget.tier_spend(tier);
+                let spend = budget.recorded_tier_spend(tier);
                 let remaining = budget.remaining(tier);
                 let bytes_stored = tier_bytes.and_then(|m| m.get(tier)).copied().unwrap_or(0);
 
@@ -758,12 +773,12 @@ impl StorageAnalytics {
 
     fn build_budget_snapshot(budget: &StorageBudget) -> BudgetSnapshot {
         BudgetSnapshot {
-            total_spend: budget.total_spend(),
+            total_spend: budget.recorded_total_spend(),
             per_tier: ALL_TIERS
                 .iter()
                 .map(|tier| TierBudgetEntry {
                     tier: tier_name(tier).to_string(),
-                    spend: budget.tier_spend(tier),
+                    spend: budget.recorded_tier_spend(tier),
                     remaining: budget.remaining(tier),
                 })
                 .collect(),
@@ -941,7 +956,7 @@ mod tests {
                 healthy: true,
                 stats: &stats,
                 metrics: &metrics,
-                cost_to_date: 0.05,
+                cost_to_date: Some(0.05),
             }],
             budget: &budget,
             tiering_config: &config,
@@ -962,7 +977,7 @@ mod tests {
         assert_eq!(p.bytes_stored, 1024);
         assert!((p.avg_retrieval_latency_ms - 150.0).abs() < f64::EPSILON);
         assert!((p.error_rate - 1.0 / 3.0).abs() < 1e-10);
-        assert!((p.cost_to_date - 0.05).abs() < f64::EPSILON);
+        assert!((p.cost_to_date.unwrap() - 0.05).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -980,7 +995,7 @@ mod tests {
                 healthy: false,
                 stats: &stats,
                 metrics: &metrics,
-                cost_to_date: 0.0,
+                cost_to_date: Some(0.0),
             }],
             budget: &budget,
             tiering_config: &config,
@@ -1057,7 +1072,7 @@ mod tests {
         let snap = analytics.snapshot(&empty_input(&budget, &config, &index, &failover));
 
         let hot = snap.tiers.iter().find(|t| t.tier == "Hot").unwrap();
-        assert!((hot.cost_to_date - 25.0).abs() < f64::EPSILON);
+        assert!((hot.cost_to_date.unwrap() - 25.0).abs() < f64::EPSILON);
         assert!((hot.budget_remaining - 75.0).abs() < f64::EPSILON);
     }
 
@@ -1163,7 +1178,7 @@ mod tests {
         let mut analytics = StorageAnalytics::new(10);
         let snap = analytics.snapshot(&empty_input(&budget, &config, &index, &failover));
 
-        assert!((snap.budget.total_spend - 16.0).abs() < f64::EPSILON);
+        assert!((snap.budget.total_spend.unwrap() - 16.0).abs() < f64::EPSILON);
         assert_eq!(snap.budget.per_tier.len(), 4);
 
         let hot = snap
@@ -1172,7 +1187,7 @@ mod tests {
             .iter()
             .find(|t| t.tier == "Hot")
             .unwrap();
-        assert!((hot.spend - 10.0).abs() < f64::EPSILON);
+        assert!((hot.spend.unwrap() - 10.0).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -1418,7 +1433,7 @@ mod tests {
                 healthy: true,
                 stats: &stats,
                 metrics: &metrics,
-                cost_to_date: 1.23,
+                cost_to_date: Some(1.23),
             }],
             budget: &budget,
             tiering_config: &config,
@@ -1440,6 +1455,37 @@ mod tests {
             prom.contains(r#"wrfcoin_storage_provider_healthy{provider="ipfs"} 1"#),
             "missing provider healthy=1 metric"
         );
+    }
+
+    #[test]
+    fn test_unknown_cost_is_null_and_has_no_prometheus_sample() {
+        let stats = StorageStats::default();
+        let metrics = InMemoryMetrics::new();
+        let budget = StorageBudget::new();
+        let config = TieringConfig::default();
+        let index = DomainContentIndex::new();
+        let failover = FailoverMetrics::default();
+        let mut input = empty_input(&budget, &config, &index, &failover);
+        input.providers = vec![ProviderInput {
+            name: "ipfs",
+            healthy: true,
+            stats: &stats,
+            metrics: &metrics,
+            cost_to_date: None,
+        }];
+        let snap = StorageAnalytics::new(1).snapshot(&input);
+        let json = serde_json::to_value(&snap).unwrap();
+        assert!(json["providers"][0]["cost_to_date"].is_null());
+        assert!(json["budget"]["total_spend"].is_null());
+        let prom = StorageAnalytics::export_prometheus(&snap);
+        for name in [
+            "provider_cost_to_date",
+            "tier_cost_to_date",
+            "budget_total_spend",
+        ] {
+            let sample = format!("wrfcoin_storage_{name}_usd");
+            assert!(!prom.lines().any(|l| l.starts_with(&sample)), "{name}");
+        }
     }
 
     #[test]
