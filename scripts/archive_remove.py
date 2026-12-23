@@ -19,7 +19,8 @@ THE WHOLE PROCEDURE
   2. Run this without --apply and read what it says. Then run it with --apply.
   3. Ask from outside for one of the printed old addresses: the answer must be 404. If a cache in front of the server
      still has it, empty that cache for these addresses.
-  4. Do the same to our own second copy of the archive. It keeps old files on purpose and does not follow by itself.
+  4. Our own second copy (`archive_mirror.py`) now stops and names the changed days. Allow exactly those days there, and
+     if the old files have to go too, delete the addresses it prints.
 """
 import argparse
 import fcntl
