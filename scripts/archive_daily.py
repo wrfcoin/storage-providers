@@ -8,6 +8,8 @@ Runs on the backend's own host, as root because it asks Docker. Python standard 
   {"schema":"wrfcoin-archive-daily/v1",
    "publish":false,                          false = rehearsal: everything is made, checked and deleted again
    "firstDay":"2027-01-20",                  the first day of the archive; null is allowed in a rehearsal only
+   "chainId":"888","networkId":"testnet",    the network, and the hash of its block 1. The run stops when the backend
+   "genesisHash":"<64 hex digits>",          answers for another one, or when the archive belongs to another one
    "api":"http://127.0.0.1:8080",            the backend on this host, never the public website
    "container":"wrfcoin-backend",            the backend's container, which makes the private list
    "archive":"/var/lib/wrfcoin-archive",     public: releases/<name>/ipfs/... and the link `current`
@@ -18,14 +20,17 @@ Runs on the backend's own host, as root because it asks Docker. Python standard 
 One day is one step, and nothing is kept for later:
   1. The backend makes the private list of stations whose owners said yes. It comes through a pipe and is never on a
      disk. A station whose owner said no since that day is not on it.
-  2. The day's files are built in a private work folder and added to a copy of the published index.
-  3. The list is made again. A station that is no longer on it is dropped, and its file is not used.
+  2. The day's readings are read, in memory only.
+  3. The list is made again, and a station that is no longer on it is dropped. Then the day is written in format 2
+     (`archive_days.py`) and added to a private copy of the published index.
   4. The new archive is written beside the old one and the link `current` is switched. Only now is the day archived.
 Whatever fails before the switch is thrown away, and the next run starts the day again with a new list. A day without
-any station is written down as finished with 0 files.
+any reading is written down as finished with 0 stations.
 
-It is gentle with the live site: at most 10 reads a minute and 300 a run. When the backend answers 429 or 5xx, or not at
-all, twice in a row, the run ends there and the next one goes on. The service unit adds a low priority and a time limit.
+Real publishing also waits until `archive_readme.txt`, which goes into the archive, names the licence of the data.
+
+It is gentle with the live site: at most 10 reads a minute and 1,200 a run (two hours). When the backend answers 429 or
+5xx, or not at all, twice in a row, the run ends there and the next one goes on. The service unit adds a low priority and a time limit.
 
 Messages and metrics hold counts and days, never a station.
 """
@@ -58,14 +63,15 @@ def _load(name):
 
 
 job = _load("archive_station_job")
-index_tool, publisher = _load("archive_index"), _load("archive_publish")
+index_tool, publisher, days_tool = _load("archive_index"), _load("archive_publish"), _load("archive_days")
 station_day, keeper, av, chain = job.station_day, job.keeper, job.av, job.chain
 
 SETTINGS_SCHEMA, RECORD_SCHEMA = "wrfcoin-archive-daily/v1", "wrfcoin-archive-daily-record/v1"
 DAYS_BACK = 7  # the backend's ARCHIVE_DAYS_BACK
-PER_MINUTE, MAX_READS, RETRY_SECONDS = 10, 300, 60
+PER_MINUTE, MAX_READS, RETRY_SECONDS = 10, 1200, 60
 LIST_SECONDS = 300
-TEXT_KEYS = ("api", "container", "archive", "state", "privateWords", "metrics")
+LICENCE_OPEN = b"NOT DECIDED YET"
+TEXT_KEYS = ("chainId", "networkId", "genesisHash", "api", "container", "archive", "state", "privateWords", "metrics")
 RELEASE_RE = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
 METRIC = "wrfcoin_station_archive_"
 
@@ -89,7 +95,13 @@ def read_settings(path: str) -> dict:
         raise ValueError("the container setting is not a container name")
     if value["publish"] or value["firstDay"] is not None:
         station_day.day_edges(value["firstDay"])
+    days_tool.check_network(value)
     return value
+
+
+def read_readme() -> bytes:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "archive_readme.txt"), "rb") as handle:
+        return handle.read()
 
 
 def make_list(container: str, day: str) -> list:
@@ -175,15 +187,19 @@ class Archive:
         return cid, manifest
 
     def days(self) -> dict:
-        """{day: number of files} of everything that is published."""
+        """{day: number of stations} of everything that is published."""
         _, manifest = self.index()
         found = {}
         for entry in manifest["entries"] if manifest else []:
+            if entry["name"] == index_tool.README:
+                continue
             name = re.fullmatch(r"station-days-(.{10})\.json", entry["name"])
-            listed = keeper.manifest_of(av.read_object(os.path.join(self.releases, self.current(), "ipfs", entry["cid"])))
-            if name is None or listed is None:
+            if name is None:
                 raise ValueError("the published index holds something that is not a station day")
-            found[name[1]] = len(listed["entries"])
+            data = av.read_object(os.path.join(self.releases, self.current(), "ipfs", entry["cid"]))
+            old = keeper.manifest_of(data)  # format 1: one file for each station
+            found[name[1]] = len(old["entries"]) if old else len(
+                {code for file in days_tool.read_list(data)[0]["files"] for code in file["stations"]})
         return found
 
     def copy_to(self, store_root: str) -> None:
@@ -254,18 +270,21 @@ class Record:
 
 
 def make_day(settings: dict, api, day: str, archive: Archive, work: str, lister) -> tuple:
-    """(stations approved, files, name of a ready but unpublished release or None)."""
+    """(stations approved, stations with readings, name of a ready but unpublished release or None)."""
     approved = lister(settings["container"], day)
-    built, _ = job.build_day(api, approved, day)
+    built = {}
+    if approved:
+        head = days_tool.day_head(api, settings, day)
+        built = {code: days_tool.chain_rows(api, code, head) for code in approved}
     # Building may take a while. Whoever stopped in the meantime is dropped here.
     still = lister(settings["container"], day)
-    built = {name: data for name, data in built.items() if name in still}
+    built = {code: rows for code, rows in built.items() if rows and code in still}
     if not built:
         return len(still), 0, None
-    folder, store = os.path.join(work, "day"), os.path.join(work, "store")
-    job.write_day(built, day, folder)
+    store = os.path.join(work, "store")
     archive.copy_to(store)
-    cid, _ = index_tool.add_day(store, folder)
+    index_tool.add_list(store, *days_tool.build(head, built))
+    cid = index_tool.set_readme(store, read_readme())
     privacy = publisher.Privacy(keeper.read_limited(settings["privateWords"], av.MAX_BLOCK))
     if not settings["publish"]:
         publisher.publish(cid, keeper.Store(store), os.path.join(work, "release"), privacy)
@@ -332,6 +351,8 @@ def run(settings: dict, say=print, lister=make_list, api=None, clock=time.time) 
             record = Record(state)
             finished = record.finished(archive)  # also refuses to go on when a published day is gone
             archive.clean()
+            if live and LICENCE_OPEN in read_readme():
+                raise ValueError("archive_readme.txt does not name the licence of the data yet; nothing is published")
             if not live:
                 say("REHEARSAL nothing is archived: everything made here is deleted again")
             rehearsed_at = None if live or record.rehearsed is None else record.rehearsed["at"]
@@ -346,21 +367,21 @@ def run(settings: dict, say=print, lister=make_list, api=None, clock=time.time) 
                 work = tempfile.mkdtemp(prefix="work-", dir=state)
                 name = None
                 try:
-                    stations, files, name = make_day(settings, api, day, archive, work, lister)
+                    stations, archived, name = make_day(settings, api, day, archive, work, lister)
                     if name is not None:
                         before = archive.current()
                         archive.switch(name)
                         if before is not None:
                             shutil.rmtree(os.path.join(archive.releases, before), ignore_errors=True)
                     if live:
-                        record.days[day] = files
+                        record.days[day] = archived
                     else:
                         record.rehearsed = {"day": day, "at": int(now)}
                         rehearsed_at = int(now)
                     record.save()
                     missing.remove(day)
-                    word = "REHEARSED, NOT ARCHIVED" if not live else "ARCHIVED" if files else "NOTHING TO ARCHIVE"
-                    say(f"{word} {day}: {stations} stations approved, {files} files")
+                    word = "REHEARSED, NOT ARCHIVED" if not live else "ARCHIVED" if archived else "NOTHING TO ARCHIVE"
+                    say(f"{word} {day}: {stations} stations approved, {archived} with readings")
                 except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError) as error:
                     say(f"FAIL {day}: {hide(error)}")  # one bad day must not hold up the others
                 finally:

@@ -56,6 +56,7 @@ HOLDINGS_MAX = 64 * 1024 * 1024
 HOLDINGS_SCHEMA = "wrfcoin-archive-holdings/v1"
 PROOF_SCHEMA = "wrfcoin-archive-proof/v1"
 NEWEST_SCHEMA = "wrfcoin-archive-newest/v1"
+DAY_LIST_SCHEMA = "wrfcoin-station-day-list/v2"  # archive_days.py
 LIMITS = """This does NOT show:
  - a separate copy, or that the bytes were stored by the keeper: fetching them on demand passes too
  - who made the proof: it is not signed"""
@@ -203,8 +204,19 @@ def manifest_of(data: bytes):
     return value
 
 
+def day_list_files(data: bytes) -> list:
+    """The CIDs a day's list of format 2 names; empty for any other object."""
+    try:
+        value = json.loads(data)
+    except (ValueError, RecursionError):
+        return []
+    if not isinstance(value, dict) or value.get("schema") != DAY_LIST_SCHEMA:
+        return []
+    return [check_cid(entry["cid"]) for entry in value["files"]]
+
+
 def walk(index: str, load):
-    """Every CID under `index`: the index itself, the manifests it names, and the files those name."""
+    """Every CID under `index`: the index itself, the manifests and day lists it names, and the files those name."""
     seen, level = set(), [check_cid(index)]
     for depth in range(3):
         following = []
@@ -220,6 +232,8 @@ def walk(index: str, load):
                 raise ValueError("the index is not an archive manifest")
             if manifest:
                 following += [check_cid(entry["cid"]) for entry in manifest["entries"]]
+            elif depth == 1:
+                following += day_list_files(data)
         level = following
     return seen
 

@@ -24,6 +24,7 @@ jobs:
           python3 -I scripts/archive_verify_test.py
           python3 -I scripts/archive_keeper_test.py
           python3 -I scripts/archive_daily_test.py
+          python3 -I scripts/archive_days_test.py
           bash scripts/archive_prototype_test.sh
       - name: Workspace gate
         run: bash scripts/ci-local.sh

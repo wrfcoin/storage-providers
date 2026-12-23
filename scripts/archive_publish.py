@@ -6,7 +6,7 @@
 STORE is a full copy made by `archive_keeper.py mirror`. OUT_FOLDER must be new or empty. It gets:
 
   ipfs/<cid>         one file for every address the index names, the index itself and the parts of the holdings file
-  ipfs/newest.json   {"schema":"wrfcoin-archive-newest/v1","index":CID,"objects":N,
+  ipfs/newest.json   {"schema":"wrfcoin-archive-newest/v1","index":CID,"objects":N,"readme":CID,
                       "holdings":{"sha256":HEX,"bytes":N,"parts":[CID,...]}}
 
 The holdings file grows with the archive and may pass the 1 MiB limit for one object, so it is cut into parts. Joined
@@ -121,6 +121,9 @@ def publish(index: str, store, folder: str, privacy: Privacy) -> dict:
         keeper.write_file(os.path.join(target, cid), piece)
     newest = {"schema": keeper.NEWEST_SCHEMA, "index": index, "objects": len(cids), "holdings": {
         "sha256": hashlib.sha256(holdings).hexdigest(), "bytes": len(holdings), "parts": parts}}
+    readme = [e["cid"] for e in keeper.manifest_of(store.read(index))["entries"] if e["name"] == "README.txt"]
+    if readme:
+        newest["readme"] = readme[0]
     keeper.write_file(os.path.join(target, "newest.json"), keeper.canonical(newest))  # last: marks a full folder
     return newest
 

@@ -18,9 +18,12 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import archive_daily as daily  # noqa: E402
+import archive_days as days  # noqa: E402
+import archive_index  # noqa: E402
 import archive_keeper as keeper  # noqa: E402
 import archive_keeper_test as fixtures  # noqa: E402
 import archive_publish as publish  # noqa: E402
+import archive_remove  # noqa: E402
 
 STATION, WEB = fixtures.STATION, fixtures.WEB_STATION
 UTC = datetime.timezone.utc
@@ -61,10 +64,15 @@ class DailyTest(unittest.TestCase):
         self.words(words, "bigtower")
         self.settings = {
             "schema": daily.SETTINGS_SCHEMA, "publish": True, "firstDay": "2026-12-20", "api": "http://127.0.0.1:8080",
+            "chainId": "888", "networkId": "testnet", "genesisHash": fixtures.api_for(fixtures.FakeSite()).block_hash(1).hex(),
             "container": "backend", "archive": os.path.join(self.root, "public"), "state": os.path.join(self.root, "state"),
             "privateWords": words, "metrics": os.path.join(self.root, "archive.prom")}
         os.mkdir(self.settings["archive"])
         self.site, self.said, self.lists, self.waits = Site(), [], [], []
+        licensed = daily.read_readme().replace(daily.LICENCE_OPEN, b"MADE UP FOR THIS TEST")
+        self.readme = mock.patch.object(daily, "read_readme", lambda: licensed)
+        self.readme.start()
+        self.addCleanup(self.readme.stop)
         self.approved = lambda day: [STATION]
         self.now = at("2026-12-21T03:30:00")
 
@@ -105,7 +113,7 @@ class DailyTest(unittest.TestCase):
     def test_a_day_is_archived_once_and_can_be_served(self):
         self.assertTrue(self.go())
         self.assertEqual(self.published(), {"2026-12-20": 1})
-        self.assertEqual(self.said, ["ARCHIVED 2026-12-20: 1 stations approved, 1 files"])
+        self.assertEqual(self.said, ["ARCHIVED 2026-12-20: 1 stations approved, 1 with readings"])
         self.assertEqual(self.lists, ["2026-12-20"] * 2)
         served = os.path.join(self.settings["archive"], "current", "ipfs")
         self.assertIn("newest.json", os.listdir(served))
@@ -137,7 +145,7 @@ class DailyTest(unittest.TestCase):
         self.approved = lambda day: []
         self.assertTrue(self.go())
         self.assertEqual(self.published(), {})
-        self.assertEqual(self.said, ["NOTHING TO ARCHIVE 2026-12-20: 0 stations approved, 0 files"])
+        self.assertEqual(self.said, ["NOTHING TO ARCHIVE 2026-12-20: 0 stations approved, 0 with readings"])
         self.assertNotIn("oldest_missing_day_end_timestamp_seconds", self.metrics())
         self.assertTrue(self.go())
         self.assertEqual(self.lists, [])
@@ -231,7 +239,7 @@ class DailyTest(unittest.TestCase):
         self.assertEqual((self.api.reads, self.waits), (1, []))
 
     def test_reads_are_limited_and_spaced(self):
-        self.assertEqual((self.go(), daily.MAX_READS, daily.PER_MINUTE), (True, 300, 10))
+        self.assertEqual((self.go(), daily.MAX_READS, daily.PER_MINUTE), (True, 1200, 10))
         self.assertEqual(self.api.throttle.gap, 6)
         used = self.api.reads
         self.setUp()
@@ -244,7 +252,7 @@ class DailyTest(unittest.TestCase):
     def test_a_rehearsal_archives_nothing_and_says_so(self):
         self.assertTrue(self.go(publish=False, firstDay=None))
         self.assertEqual(self.said, ["REHEARSAL nothing is archived: everything made here is deleted again",
-                                     "REHEARSED, NOT ARCHIVED 2026-12-20: 1 stations approved, 1 files"])
+                                     "REHEARSED, NOT ARCHIVED 2026-12-20: 1 stations approved, 1 with readings"])
         self.assertEqual(os.listdir(self.settings["archive"]), [])
         self.assert_nothing_left()
         self.assertEqual(self.metrics(), {"last_run_timestamp_seconds": self.now, "last_run_success": 1, "publishing": 0,
@@ -289,7 +297,7 @@ class DailyTest(unittest.TestCase):
         for name in os.listdir(folder):
             path = os.path.join(folder, name)
             with open(path, "rb") as handle:
-                if b"wrfcoin-station-day/v1" not in handle.read():
+                if b"wrfcoin-station-days/v2" not in handle.read():
                     continue
             with open(path, "ab") as handle:
                 handle.write(b" ")
