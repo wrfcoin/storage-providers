@@ -98,6 +98,22 @@ class ArchiveVerifyTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 av.read_object(path)
 
+    def test_refuses_uppercase_or_padded_cid(self):
+        with self.assertRaises(ValueError):
+            av.digest_from_cid("b" + EMPTY_CID[1:].upper())
+        with self.assertRaises(ValueError):
+            av.digest_from_cid(EMPTY_CID + "=")
+
+    def test_read_object_refuses_symlink(self):
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "real")
+            link = os.path.join(d, "link")
+            with open(target, "wb") as handle:
+                handle.write(b"ok")
+            os.symlink(target, link)
+            with self.assertRaises(OSError):
+                av.read_object(link)
+
 
 if __name__ == "__main__":
     unittest.main()

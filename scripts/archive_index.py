@@ -77,7 +77,7 @@ def entry_for(name: str, data: bytes) -> dict:
 def read_index(root: str) -> list:
     """The entries of the store's index, after checking everything it names: a damaged store must not grow."""
     path = os.path.join(root, "index.json")
-    if not os.path.exists(path):
+    if not os.path.lexists(path):
         return []
     data = av.read_object(path)
     index = keeper.manifest_of(data)

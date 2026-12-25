@@ -172,7 +172,12 @@ class Store:
     def __init__(self, root: str):
         self.folder = os.path.join(root, "objects")
 
+    def _check_folder(self) -> None:
+        if os.path.islink(self.folder):
+            raise ValueError("the objects folder must not be a symlink")
+
     def read(self, cid: str) -> bytes:
+        self._check_folder()
         data = av.read_object(os.path.join(self.folder, check_cid(cid)))
         if not av.verify(cid, data):
             raise ValueError(f"the stored copy of {cid} is damaged")
@@ -186,10 +191,18 @@ class Store:
             return False
 
     def write(self, cid: str, data: bytes) -> None:
+        self._check_folder()
         if not av.verify(check_cid(cid), data):
             raise ValueError(f"the bytes received for {cid} do not match that address")
         os.makedirs(self.folder, exist_ok=True)
         write_file(os.path.join(self.folder, cid), data)
+
+
+def open_lock(path: str):
+    """Open a lock file without following a symlink."""
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    return os.fdopen(fd, "w", encoding="ascii")
 
 
 def manifest_of(data: bytes):
@@ -366,7 +379,9 @@ def check(api, epoch: int, keeper: str, holdings_bytes: bytes, proof_bytes: byte
 
 
 def read_limited(path: str, limit: int) -> bytes:
-    with open(path, "rb") as handle:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as handle:
         data = handle.read(limit + 1)
     if len(data) > limit:
         raise ValueError(f"{path} is too large")

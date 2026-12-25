@@ -26,6 +26,7 @@ import argparse
 import fcntl
 import importlib.util
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -70,7 +71,7 @@ def remove(settings: dict, code: str, apply: bool, say=print) -> int:
     if not daily.station_day.STATION_RE.fullmatch(code):
         raise ValueError("a station code looks like st_ and 12 hex digits")
     state, archive = settings["state"], daily.Archive(settings["archive"])
-    with open(os.path.join(state, "lock"), "w", encoding="ascii") as lock:
+    with keeper.open_lock(os.path.join(state, "lock")) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -87,8 +88,14 @@ def remove(settings: dict, code: str, apply: bool, say=print) -> int:
             store = keeper.Store(root)
             entries, objects, changed = [], [], 0
             for entry in manifest["entries"]:
-                day = entry["name"].removeprefix("station-days-").removesuffix(".json")
-                new = None if entry["name"] == index_tool.README else without(store.read(entry["cid"]), day, code, store.read)
+                if entry["name"] == index_tool.README:
+                    entries.append(entry)
+                    continue
+                matched = re.fullmatch(r"station-days-([0-9]{4}-[0-9]{2}-[0-9]{2})\.json", entry["name"])
+                if matched is None:
+                    raise ValueError("the published index holds something that is not a station day")
+                day = matched[1]
+                new = without(store.read(entry["cid"]), day, code, store.read)
                 if new is None:
                     entries.append(entry)
                     continue
