@@ -14,6 +14,7 @@ import re
 import sys
 import tempfile
 import unittest
+from urllib.parse import parse_qs, urlsplit
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -31,6 +32,54 @@ import archive_verify as av  # noqa: E402
 DAY, STATION, WEB = fixtures.DAY, fixtures.STATION, fixtures.WEB_STATION
 NETWORK = {"chainId": "888", "networkId": "testnet", "genesisHash": "ab" * 32}
 HEAD = days.make_head(NETWORK, DAY, {"height": 1000, "hash": "01" * 32}, {"height": 2121, "hash": "02" * 32})
+
+
+class StationHistoryWindows(unittest.TestCase):
+    def test_inclusive_windows_with_independent_cursors(self):
+        for size, lengths in [(33600, [33600]), (33601, [33600, 1]), (86400, [33600, 33600, 19200])]:
+            with self.subTest(size=size):
+                calls = []
+
+                def get(path):
+                    query = parse_qs(urlsplit(path).query)
+                    lo, hi = (int(query[k][0]) for k in ("fromHeight", "toHeight"))
+                    if "after" in query:
+                        self.assertEqual((query["after"], query["offset"]), ([str(lo)], ["1"]))
+                        height, following = hi, None
+                    else:
+                        calls.append((lo, hi))
+                        height = lo
+                        following = {"after": lo, "offset": 1} if hi > lo else None
+                    row = dict.fromkeys(days.station_day.FIELDS)
+                    row.update(height=height, observedAt=None)
+                    return {"observations": [row], "station": {"alias": STATION},
+                            "chainHeight": size + 99, "next": following}
+
+                api = mock.Mock()
+                api.get.side_effect = get
+                result = days.station_day.read_readings(api, STATION, 100, size + 99)
+                expected, heights, start = [], [], 100
+                for length in lengths:
+                    end = start + length - 1
+                    expected.append((start, end))
+                    heights.extend([start, end] if end > start else [start])
+                    start = end + 1
+                self.assertEqual(calls, expected)
+                self.assertEqual([r["height"] for r in result], heights)
+
+    def test_page_budget_is_shared_across_windows(self):
+        api = mock.Mock()
+        api.get.return_value = {"station": {"alias": STATION}, "observations": [], "chainHeight": 33601}
+        with mock.patch.object(days.station_day, "MAX_PAGES", 1):
+            with self.assertRaisesRegex(ValueError, "too many pages"):
+                days.station_day.read_readings(api, STATION, 1, 33601)
+        self.assertEqual(api.get.call_count, 1)
+
+    def test_incomplete_last_window_fails_the_day(self):
+        api = mock.Mock()
+        api.get.return_value = {"station": {"alias": STATION}, "observations": [], "chainHeight": 33600}
+        with self.assertRaisesRegex(ValueError, "whole day"):
+            days.station_day.read_readings(api, STATION, 1, 33601)
 
 
 def code(number):
