@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -150,6 +151,13 @@ class MirrorTest(unittest.TestCase):
             mirror.mirror(self.settings, (), self.said.append, self.fetch, fixtures.chain.Throttle(1e9), lambda: next(values))
         self.free[0] = 10 ** 12
         self.go()
+
+    def test_unchanged_index_at_disk_floor_does_not_rewrite_index(self):
+        self.go()
+        self.free[0] = 30 * mirror.GIB
+        with mock.patch.object(keeper, "write_file", side_effect=AssertionError("must not rewrite unchanged index.json")):
+            self.go()
+        self.assertRegex(self.said[-1], "^OK: 2 days, 6 files, all checked; 0 new$")
 
     def test_a_wrong_answer_or_a_damaged_copy_is_noticed(self):
         self.go()

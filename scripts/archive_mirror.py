@@ -155,9 +155,10 @@ def mirror(settings: dict, allowed=(), say=print, fetcher=chain.fetch, throttle=
         old = set()
         for day in changed:
             old |= {ours[day], *names_of(store.read(ours[day]))}
-        if index != held and free() - len(index) < spare:
-            raise ValueError(f"stopped before this disk has less than {settings['minFreeGiB']} GiB free")
-        keeper.write_file(held_path, index)  # last: only a whole copy becomes the one we compare with
+        if index != held:
+            if free() - len(index) < spare:
+                raise ValueError(f"stopped before this disk has less than {settings['minFreeGiB']} GiB free")
+            keeper.write_file(held_path, index)  # last: only a whole copy becomes the one we compare with
         if os.path.exists(os.path.join(folder, "first-run")):
             os.unlink(os.path.join(folder, "first-run"))
         for address in sorted(old - named):
