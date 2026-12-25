@@ -10,6 +10,10 @@
           "conclusion": "success"
         },
         {
+          "name": "Archive script tests",
+          "conclusion": "success"
+        },
+        {
           "name": "Workspace gate",
           "conclusion": "success"
         }
