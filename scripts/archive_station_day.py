@@ -56,6 +56,7 @@ PAGE_KEYS = {"station", "window", "observations", "next", "chainHeight"}
 STATION_KEYS = {"alias", "latitude", "longitude"}
 PAGE = 500
 MAX_PAGES = 200
+HISTORY_WINDOW = 33_600  # backend public-station-history-routes.ts, inclusive
 BLOCK_SECONDS = 77  # only a first guess when looking for the day's edges
 UTC = datetime.timezone.utc
 
@@ -144,8 +145,20 @@ def number(value):
 
 
 def read_readings(api, station: str, first: int, last: int):
+    """Read one UTC day, resetting the API cursor at each inclusive height boundary."""
+    if first < 1 or last < first:
+        raise ValueError("invalid station history range")
+    out = []
+    pages = iter(range(MAX_PAGES))  # Preserve the request budget across the entire day.
+    for start in range(first, last + 1, HISTORY_WINDOW):
+        stop = min(last, start + HISTORY_WINDOW - 1)
+        out.extend(_read_window(api, station, start, stop, pages))
+    return out
+
+
+def _read_window(api, station: str, first: int, last: int, pages):
     out, cursor, seen = [], "", set()
-    for _ in range(MAX_PAGES):
+    for _ in pages:
         page = api.get(f"/api/public/station-history/{station}?fromHeight={first}&toHeight={last}{cursor}&limit={PAGE}")
         rows, tip = page.get("observations"), page.get("chainHeight")
         if not isinstance(rows, list) or page.get("station", {}).get("alias") != station:
