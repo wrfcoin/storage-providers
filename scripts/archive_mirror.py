@@ -85,6 +85,8 @@ def day_entries(index: bytes) -> dict:
 
 def mirror(settings: dict, allowed=(), say=print, fetcher=chain.fetch, throttle=None, free=None) -> None:
     folder, spare = settings["folder"], settings["minFreeGiB"] * GIB
+    for day in allowed:
+        days.station_day.day_edges(day)
     throttle, free = throttle or chain.Throttle(PER_MINUTE), free or (lambda: shutil.disk_usage(folder).free)
     os.makedirs(folder, exist_ok=True)
     store, held_path = keeper.Store(folder), os.path.join(folder, "index.json")
@@ -98,19 +100,19 @@ def mirror(settings: dict, allowed=(), say=print, fetcher=chain.fetch, throttle=
     def load(cid: str) -> bytes:
         nonlocal fetched
         if os.path.lexists(os.path.join(store.folder, cid)):
-            return store.read(cid)  # a damaged file here stops the run; it is never replaced silently
+            return store.read(cid)  # a damaged file or symlink here stops the run; it is never replaced silently
         if free() - av.MAX_BLOCK < spare:
             raise ValueError(f"stopped before this disk has less than {settings['minFreeGiB']} GiB free")
         store.write(cid, fetch(cid, av.MAX_BLOCK))
         fetched += 1
         return store.read(cid)
 
-    with open(os.path.join(folder, "lock"), "w", encoding="ascii") as lock:
+    with keeper.open_lock(os.path.join(folder, "lock")) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise ValueError("another run is going on") from None
-        held = av.read_object(held_path) if os.path.exists(held_path) else None
+        held = av.read_object(held_path) if os.path.lexists(held_path) else None
         if held is None and os.path.isdir(store.folder) and os.listdir(store.folder) and not os.path.exists(os.path.join(folder, "first-run")):
             raise ValueError("index.json is missing beside the files of this copy; somebody has to look")
         if held is None:
@@ -137,11 +139,13 @@ def mirror(settings: dict, allowed=(), say=print, fetcher=chain.fetch, throttle=
         for day, address in theirs.items():
             data = load(address)
             if keeper.day_list_files(data):
-                head = days.read_list(data)[1]
+                listed, head = days.read_list(data)
                 if days.check_network(head) != network:
                     raise ValueError("the site's archive belongs to another network")
                 if head["day"] != day:
                     raise ValueError("the index names another day than a list")
+                for entry in listed["files"]:
+                    days.read_file(entry, head, load)
             elif keeper.manifest_of(data) is None:
                 raise ValueError("the index names something that is not a day")
         named = keeper.walk(cid, load)
@@ -151,6 +155,8 @@ def mirror(settings: dict, allowed=(), say=print, fetcher=chain.fetch, throttle=
         old = set()
         for day in changed:
             old |= {ours[day], *names_of(store.read(ours[day]))}
+        if index != held and free() - len(index) < spare:
+            raise ValueError(f"stopped before this disk has less than {settings['minFreeGiB']} GiB free")
         keeper.write_file(held_path, index)  # last: only a whole copy becomes the one we compare with
         if os.path.exists(os.path.join(folder, "first-run")):
             os.unlink(os.path.join(folder, "first-run"))

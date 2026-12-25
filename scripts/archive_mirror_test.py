@@ -214,6 +214,62 @@ class MirrorTest(unittest.TestCase):
             self.assertEqual(mirror.main([path]), 1)
         self.assertRegex(out.getvalue().splitlines()[-1], "^PROBLEM: ")
 
+    def test_refuses_invalid_allowed_day_name(self):
+        self.go()
+        for bad in ("../2026-12-20", "2026-99-99", "not-a-day"):
+            self.refused("day|time data", bad)
+
+    def test_refuses_symlink_in_index_objects_and_lock(self):
+        self.go()
+        # Symlinked lock file must not clobber target.
+        outside = os.path.join(self.root, "outside")
+        with open(outside, "wb") as handle:
+            handle.write(b"keep")
+        lock_path = os.path.join(self.settings["folder"], "lock")
+        os.unlink(lock_path)
+        os.symlink(outside, lock_path)
+        with self.assertRaises(OSError):
+            self.go()
+        with open(outside, "rb") as handle:
+            self.assertEqual(handle.read(), b"keep")
+        os.unlink(lock_path)
+
+        # Symlinked index.json (including dangling) must be refused.
+        idx_path = os.path.join(self.settings["folder"], "index.json")
+        with open(idx_path, "rb") as handle:
+            saved_index = handle.read()
+        os.unlink(idx_path)
+        os.symlink(os.path.join(self.root, "missing"), idx_path)
+        with self.assertRaises(OSError):
+            self.go()
+        os.unlink(idx_path)
+        with open(idx_path, "wb") as handle:
+            handle.write(saved_index)
+
+        # Symlinked objects/ directory must be refused.
+        real_objects = os.path.join(self.settings["folder"], "objects")
+        moved_objects = os.path.join(self.root, "moved-objects")
+        os.rename(real_objects, moved_objects)
+        os.symlink(moved_objects, real_objects)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            self.go()
+
+    def test_refuses_format2_chunk_with_mismatched_declared_size(self):
+        self.go()
+        head = days.make_head(NETWORK, DAYS[2], {"height": 1000, "hash": "01" * 32}, {"height": 2121, "hash": "02" * 32})
+        day_list, files = days.build(head, {code(1): rows(5, 1)})
+        tampered = json.loads(day_list)
+        tampered["files"][0]["bytes"] = 1  # wrong declared byte length for a valid CID
+        tampered_bytes = keeper.canonical(tampered)
+        store = keeper.Store(self.site)
+        for cid, body in files.items():
+            store.write(cid, body)
+        store.write(av.raw_cid_v1(tampered_bytes), tampered_bytes)
+        entries = keeper.manifest_of(store.read(self.index))["entries"]
+        entries.append(archive_index.entry_for(archive_index.day_name(DAYS[2]), tampered_bytes))
+        self.index = archive_index.write_index(self.site, entries, [])
+        self.refused("does not match its address")
+
 
 if __name__ == "__main__":
     unittest.main()

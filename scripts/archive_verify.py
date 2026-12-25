@@ -35,8 +35,8 @@ def raw_cid_v1(data: bytes) -> str:
 
 def digest_from_cid(cid: str) -> bytes:
     """Return the SHA-256 digest inside a raw CIDv1; raise ValueError for any other CID shape."""
-    if not cid.startswith("b"):
-        raise ValueError("not a base32 CIDv1 (expected 'b' multibase prefix)")
+    if not isinstance(cid, str) or not cid.startswith("b") or cid != cid.lower() or "=" in cid:
+        raise ValueError("not a canonical lowercase unpadded base32 CIDv1 (expected 'b' prefix)")
     body = cid[1:].upper()
     body += "=" * (-len(body) % 8)
     binary = base64.b32decode(body)
@@ -46,7 +46,9 @@ def digest_from_cid(cid: str) -> bytes:
 
 
 def read_object(path: str) -> bytes:
-    with open(path, "rb") as handle:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as handle:
         data = handle.read(MAX_BLOCK + 1)
     if len(data) > MAX_BLOCK:
         raise ValueError(f"{path}: larger than {MAX_BLOCK} bytes; split it before archiving")
