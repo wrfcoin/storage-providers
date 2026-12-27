@@ -377,6 +377,24 @@ class DailyTest(unittest.TestCase):
             for line in handle.read().splitlines():
                 self.assertTrue(re.fullmatch(r"# (HELP|TYPE) wrfcoin_\w+ .+|wrfcoin_\w+ -?[0-9]+", line), line)
 
+    def test_refuses_symlink_lock_and_record(self):
+        os.makedirs(self.settings["state"], exist_ok=True)
+        outside = os.path.join(self.root, "outside")
+        with open(outside, "wb") as handle:
+            handle.write(b"keep")
+        lock_path = os.path.join(self.settings["state"], "lock")
+        os.symlink(outside, lock_path)
+        with self.assertRaises(OSError):
+            self.go()
+        with open(outside, "rb") as handle:
+            self.assertEqual(handle.read(), b"keep")
+        os.unlink(lock_path)
+
+        record_path = os.path.join(self.settings["state"], "days.json")
+        os.symlink(os.path.join(self.root, "missing-days.json"), record_path)
+        self.assertFalse(self.go())
+        self.assertEqual(self.published(), {})
+
 
 if __name__ == "__main__":
     unittest.main()

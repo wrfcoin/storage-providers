@@ -193,13 +193,18 @@ class Archive:
         for entry in manifest["entries"] if manifest else []:
             if entry["name"] == index_tool.README:
                 continue
-            name = re.fullmatch(r"station-days-(.{10})\.json", entry["name"])
+            name = re.fullmatch(r"station-days-([0-9]{4}-[0-9]{2}-[0-9]{2})\.json", entry["name"])
             if name is None:
                 raise ValueError("the published index holds something that is not a station day")
             data = av.read_object(os.path.join(self.releases, self.current(), "ipfs", entry["cid"]))
             old = keeper.manifest_of(data)  # format 1: one file for each station
-            found[name[1]] = len(old["entries"]) if old else len(
-                {code for file in days_tool.read_list(data)[0]["files"] for code in file["stations"]})
+            if old:
+                found[name[1]] = len(old["entries"])
+            else:
+                listed, head = days_tool.read_list(data)
+                if head["day"] != name[1]:
+                    raise ValueError("the published index names another day than a list")
+                found[name[1]] = len({code for file in listed["files"] for code in file["stations"]})
         return found
 
     def copy_to(self, store_root: str) -> None:
@@ -249,7 +254,7 @@ class Record:
     def __init__(self, state: str):
         self.path = os.path.join(state, "days.json")
         self.days, self.rehearsed = {}, None
-        if os.path.exists(self.path):
+        if os.path.lexists(self.path):
             value = json.loads(av.read_object(self.path))
             if not isinstance(value, dict) or value.get("schema") != RECORD_SCHEMA \
                     or not isinstance(value.get("days"), dict):
@@ -337,7 +342,7 @@ def run(settings: dict, say=print, lister=make_list, api=None, clock=time.time) 
     live, state = settings["publish"], settings["state"]
     os.makedirs(state, exist_ok=True)
     os.chmod(state, 0o700)
-    with open(os.path.join(state, "lock"), "w", encoding="ascii") as lock:
+    with keeper.open_lock(os.path.join(state, "lock")) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
