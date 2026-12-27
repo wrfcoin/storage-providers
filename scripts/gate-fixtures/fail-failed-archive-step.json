@@ -1,0 +1,26 @@
+{
+  "jobs": [
+    {
+      "name": "build",
+      "conclusion": "success",
+      "runner_name": "GitHub Actions 1",
+      "steps": [
+        {
+          "name": "Set up job",
+          "conclusion": "success"
+        },
+        {
+          "name": "Archive script tests",
+          "conclusion": "failure"
+        },
+        {
+          "name": "Workspace gate",
+          "conclusion": "success"
+        }
+      ],
+      "labels": [
+        "ubuntu-latest"
+      ]
+    }
+  ]
+}
